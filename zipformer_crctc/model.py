@@ -22,6 +22,12 @@ import k2
 import torch
 import torch.nn as nn
 from encoder_interface import EncoderInterface
+from ifmdd_losses import (
+    CTCLossWithLabelPriors,
+    batched_ottc_loss_bucketized,
+    make_ottc_inputs,
+    pad_flat_targets,
+)
 from scaling import ScaledLinear
 
 from icefall.utils import add_sos, make_pad_mask
@@ -42,7 +48,10 @@ class AsrModel(nn.Module):
         use_transducer: bool = True,
         use_ctc: bool = False,
         use_attention_decoder: bool = False,
-        use_ctc_hybrid_head: bool = False
+        use_ctc_hybrid_head: bool = False,
+        ctc_loss_type: str = "ctc",
+        label_prior_scale: float = 0.3,
+        label_prior_momentum: float = 0.9,
     ):
         """A joint CTC & Transducer ASR model.
 
@@ -109,6 +118,7 @@ class AsrModel(nn.Module):
             assert joiner is None
 
         self.use_ctc = use_ctc
+        self.ctc_loss_type = ctc_loss_type
         if use_ctc:
             # Modules for CTC head
             self.ctc_output = nn.Sequential(
@@ -116,8 +126,15 @@ class AsrModel(nn.Module):
                 nn.Linear(encoder_dim, vocab_size),
                 nn.LogSoftmax(dim=-1),
             )
-            
-            
+            if ctc_loss_type in ("ottc", "crottc"):
+                self.ctc_weight_output = nn.Linear(encoder_dim, 1)
+            if ctc_loss_type == "ctc_label_prior":
+                self.ctc_label_prior_loss = CTCLossWithLabelPriors(
+                    vocab_size=vocab_size,
+                    blank=0,
+                    prior_scaling_factor=label_prior_scale,
+                    prior_momentum=label_prior_momentum,
+                )
         self.use_ctc_hybrid_head = use_ctc_hybrid_head
         if use_ctc_hybrid_head:
             logging.info("Initializing CTC hybrid head")
@@ -190,18 +207,63 @@ class AsrModel(nn.Module):
             Target Tensor of shape (sum(target_lengths)). The targets are assumed
             to be un-padded and concatenated within 1 dimension.
         """
-        # Compute CTC log-prob
-        ctc_output = self.ctc_output(encoder_out)  # (N, T, C)
+        ctc_logits = self.ctc_output[:2](encoder_out)
+        ctc_log_probs = nn.functional.log_softmax(ctc_logits, dim=-1)
+        if self.ctc_loss_type == "ottc":
+            return self._forward_ottc(
+                encoder_out,
+                ctc_logits,
+                encoder_out_lens,
+                targets,
+                target_lengths,
+            )
+        if self.ctc_loss_type == "ctc_label_prior":
+            return self.ctc_label_prior_loss(
+                log_probs=ctc_log_probs,
+                targets=targets,
+                input_lengths=encoder_out_lens,
+                target_lengths=target_lengths,
+                collect_priors=self.training,
+            )
+        return self._forward_torch_ctc(
+            ctc_log_probs, encoder_out_lens, targets, target_lengths
+        )
 
-        ctc_loss = torch.nn.functional.ctc_loss(
-            log_probs=ctc_output.permute(1, 0, 2),  # (T, N, C)
+    @staticmethod
+    def _forward_torch_ctc(log_probs, input_lengths, targets, target_lengths):
+        return nn.functional.ctc_loss(
+            log_probs=log_probs.permute(1, 0, 2),
             targets=targets.cpu(),
-            input_lengths=encoder_out_lens.cpu(),
+            input_lengths=input_lengths.cpu(),
             target_lengths=target_lengths.cpu(),
             reduction="sum",
             zero_infinity=True,
         )
-        return ctc_loss
+
+    def _forward_ottc(
+        self, encoder_out, logits, input_lengths, targets, target_lengths
+    ):
+        padded_targets = pad_flat_targets(targets, target_lengths)
+        weight_logits = self.ctc_weight_output(encoder_out).squeeze(-1)
+        frame_weights, target_weights, frame_mask, one_hot_targets = make_ottc_inputs(
+            logits,
+            input_lengths,
+            padded_targets,
+            target_lengths,
+            weight_logits,
+        )
+        target_steps = torch.arange(
+            padded_targets.size(1), device=logits.device
+        ).unsqueeze(0)
+        target_mask = target_steps < target_lengths.to(logits.device).unsqueeze(1)
+        return batched_ottc_loss_bucketized(
+            logits,
+            one_hot_targets,
+            frame_weights,
+            target_weights,
+            frame_mask,
+            target_mask,
+        )
 
     def forward_cr_ctc(
         self,
@@ -226,22 +288,27 @@ class AsrModel(nn.Module):
           cr_loss_masked_scale:
             The loss scale used to scale up the cr_loss at masked positions.
         """
-        # Compute CTC loss
-        ctc_output = self.ctc_output(encoder_out)  # (2 * N, T, C)
+        # Compute the base CTC or OTTC loss on two augmented views.
+        ctc_logits = self.ctc_output[:2](encoder_out)
+        ctc_output = nn.functional.log_softmax(ctc_logits, dim=-1)
         if self.use_ctc_hybrid_head:
             blank_logprob = self.blank_pred(encoder_out) # (2 * N, T, 1)
             scale_prob = torch.clamp(1 - torch.exp(blank_logprob), min=1e-6)
             ctc_output = torch.log(scale_prob) + ctc_output
             ctc_output = torch.cat((blank_logprob,ctc_output), dim=-1).contiguous()
         
-        ctc_loss = torch.nn.functional.ctc_loss(
-            log_probs=ctc_output.permute(1, 0, 2),  # (T, 2 * N, C)
-            targets=targets.cpu(),
-            input_lengths=encoder_out_lens.cpu(),
-            target_lengths=target_lengths.cpu(),
-            reduction="sum",
-            zero_infinity=True,
-        )
+        if self.ctc_loss_type == "crottc":
+            ctc_loss = self._forward_ottc(
+                encoder_out,
+                ctc_logits,
+                encoder_out_lens,
+                targets,
+                target_lengths,
+            )
+        else:
+            ctc_loss = self._forward_torch_ctc(
+                ctc_output, encoder_out_lens, targets, target_lengths
+            )
         
                 
         # Compute consistency regularization loss
@@ -530,6 +597,11 @@ class AsrModel(nn.Module):
             attention_decoder_loss = torch.empty(0)
 
         return simple_loss, pruned_loss, ctc_loss, attention_decoder_loss, cr_loss
+
+    def finalize_label_priors(self) -> bool:
+        if hasattr(self, "ctc_label_prior_loss"):
+            return self.ctc_label_prior_loss.finalize_epoch()
+        return False
 
 
 def downsample_time_mask(time_mask: torch.Tensor, dtype: torch.dtype):

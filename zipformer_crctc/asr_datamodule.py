@@ -22,7 +22,7 @@ import inspect
 import logging
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from glob import glob
 
 import torch
@@ -199,6 +199,70 @@ class MultilingualAsrDataModule:
             default="librispeech_cuts_train-clean-100.jsonl.gz",
             help="Train manifest file.",
         )
+        group.add_argument(
+            "--train-shar-dir",
+            type=str,
+            default=None,
+            help="Comma-separated local SHAR directories used for training.",
+        )
+        group.add_argument(
+            "--valid-shar-dir",
+            type=str,
+            default=None,
+            help="Comma-separated local SHAR directories used for validation.",
+        )
+        group.add_argument(
+            "--unsup-shar-dir",
+            type=str,
+            default=None,
+            help="Comma-separated local pseudo-label SHAR directories.",
+        )
+        group.add_argument(
+            "--max-shards",
+            type=int,
+            default=0,
+            help="Limit each configured SHAR split to this many shards; 0 uses all.",
+        )
+
+    def cuts_from_shar_dirs(self, value: str, *, shuffle: bool) -> CutSet:
+        """Load one or more local SHAR directories with paired shard validation."""
+        cuts, recordings = self._find_shar_pairs(value, self.args.max_shards)
+        logging.info(
+            "Loading %s paired SHAR shards from %s", len(cuts), value
+        )
+        return CutSet.from_shar(
+            fields={"cuts": cuts, "recording": recordings},
+            split_for_dataloading=True,
+            shuffle_shards=shuffle,
+            stateful_shuffle=shuffle,
+        )
+
+    @staticmethod
+    def _find_shar_pairs(value: str, max_shards: int = 0) -> Tuple[List[str], List[str]]:
+        directories = [
+            Path(item.strip()).expanduser() for item in value.split(",") if item.strip()
+        ]
+        if not directories:
+            raise ValueError("At least one SHAR directory is required")
+
+        pairs = []
+        for directory in directories:
+            if not directory.is_dir():
+                raise FileNotFoundError(f"SHAR directory does not exist: {directory}")
+            for cuts_path in sorted(directory.glob("cuts.*.jsonl.gz")):
+                shard = cuts_path.name[len("cuts.") : -len(".jsonl.gz")]
+                recording_path = directory / f"recording.{shard}.tar"
+                if not recording_path.is_file():
+                    raise FileNotFoundError(
+                        f"Missing recording shard paired with {cuts_path}: {recording_path}"
+                    )
+                pairs.append((str(cuts_path), str(recording_path)))
+
+        if not pairs:
+            raise FileNotFoundError(f"No paired SHAR shards found in: {value}")
+        if max_shards > 0:
+            pairs = pairs[:max_shards]
+        return [pair[0] for pair in pairs], [pair[1] for pair in pairs]
 
     def train_dataloaders(
         self,

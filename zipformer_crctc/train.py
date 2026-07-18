@@ -55,11 +55,29 @@ It supports training with:
 import re
 import argparse
 import copy
+import json
 import logging
+import os
 import warnings
+from collections import Counter
 from pathlib import Path
 from shutil import copyfile
 from typing import Any, Dict, Optional, Tuple, Union
+
+# Older Zipformer helpers still use torch.cuda.amp decorators.  Filter their
+# deprecation warning before importing those modules so interactive logs start
+# with the actual training configuration.
+warnings.filterwarnings(
+    "ignore",
+    category=FutureWarning,
+    message=r"`torch\.cuda\.amp\.custom_(fwd|bwd).*",
+)
+warnings.filterwarnings(
+    "ignore",
+    category=FutureWarning,
+    message=r"`torch\.cuda\.amp\.autocast.*",
+)
+
 import wandb
 
 import k2
@@ -83,6 +101,7 @@ from subsampling import Conv2dSubsampling
 from torch import Tensor
 from torch.cuda.amp import GradScaler
 from torch.nn.parallel import DistributedDataParallel as DDP
+from tqdm.auto import tqdm
 from zipformer import Zipformer2
 
 from icefall import diagnostics
@@ -93,6 +112,7 @@ from icefall.checkpoint import (
     update_averaged_model,
 )
 from icefall.dist import cleanup_dist, setup_dist
+from icefall.decode import ctc_greedy_search
 from icefall.env import get_env_info
 from icefall.err import raise_grad_scale_is_too_small_error
 from icefall.hooks import register_inf_check_hooks
@@ -105,8 +125,17 @@ from icefall.utils import (
 )
 
 LRSchedulerType = Union[torch.optim.lr_scheduler._LRScheduler, optim.LRScheduler]
-import warnings
-warnings.filterwarnings('ignore')
+
+
+class _ZipformerLogFilter(logging.Filter):
+    def __init__(self, show_internals: bool):
+        super().__init__()
+        self.show_internals = show_internals
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self.show_internals or record.levelno > logging.INFO:
+            return True
+        return Path(record.pathname).name != "scaling.py"
 
 def get_adjusted_batch_count(params: AttributeDict) -> float:
     # returns the number of batches we would have used so far if we had used the reference
@@ -378,6 +407,57 @@ def get_parser():
         default=30,
         help="Number of epochs to train.",
     )
+    parser.add_argument(
+        "--max-train-batches",
+        type=int,
+        default=0,
+        help="Stop each epoch after this many batches; 0 runs the full epoch.",
+    )
+    parser.add_argument(
+        "--valid-interval",
+        type=int,
+        default=3000,
+        help="Run validation after this many global training batches.",
+    )
+    parser.add_argument(
+        "--valid-every-epochs",
+        type=int,
+        default=0,
+        help=(
+            "Validate at the end of every N epochs; 0 uses "
+            "--valid-interval during training batches."
+        ),
+    )
+    parser.add_argument(
+        "--show-progress",
+        type=str2bool,
+        default=False,
+        help="Show tqdm progress bars for training and validation.",
+    )
+    parser.add_argument(
+        "--verbose",
+        type=str2bool,
+        default=False,
+        help="Log every training batch instead of using --log-interval.",
+    )
+    parser.add_argument(
+        "--epoch-batches-hint",
+        type=int,
+        default=0,
+        help="Optional tqdm total for one epoch; 0 uses an indeterminate bar.",
+    )
+    parser.add_argument(
+        "--valid-decode",
+        type=str2bool,
+        default=False,
+        help="Greedy-decode validation batches and report token error rate.",
+    )
+    parser.add_argument(
+        "--log-zipformer-internals",
+        type=str2bool,
+        default=False,
+        help="Keep verbose ScheduledFloat/Whitening INFO messages.",
+    )
 
     parser.add_argument(
         "--start-epoch",
@@ -406,6 +486,32 @@ def get_parser():
         It specifies the directory where all training related
         files, e.g., checkpoints, log, etc, are saved
         """,
+    )
+
+    parser.add_argument(
+        "--init-checkpoint",
+        type=str,
+        default="",
+        help=(
+            "Initialize matching model parameters from a checkpoint before "
+            "starting epoch 1. Supports both a bare state_dict and an "
+            "Icefall checkpoint containing a 'model' state_dict."
+        ),
+    )
+    parser.add_argument(
+        "--init-modules",
+        type=str,
+        default="",
+        help=(
+            "Optional comma-separated parameter prefixes to initialize; "
+            "empty loads every compatible parameter."
+        ),
+    )
+    parser.add_argument(
+        "--init-strict",
+        type=str2bool,
+        default=False,
+        help="Fail if initialized and current model state_dicts do not match exactly.",
     )
 
     parser.add_argument(
@@ -495,6 +601,25 @@ def get_parser():
         type=float,
         default=0.2,
         help="Scale for CTC loss.",
+    )
+    parser.add_argument(
+        "--ctc-loss-type",
+        type=str,
+        choices=["auto", "ctc", "ctc_label_prior", "ottc", "crctc", "crottc"],
+        default="auto",
+        help="CTC-family objective. 'auto' preserves --use-cr-ctc behavior.",
+    )
+    parser.add_argument(
+        "--label-prior-scale",
+        type=float,
+        default=0.3,
+        help="Acoustic label-prior subtraction scale for ctc_label_prior.",
+    )
+    parser.add_argument(
+        "--label-prior-momentum",
+        type=float,
+        default=0.9,
+        help="Cross-epoch EMA momentum for acoustic label priors.",
     )
 
     parser.add_argument(
@@ -648,8 +773,10 @@ def get_params() -> AttributeDict:
         {
             "best_train_loss": float("inf"),
             "best_valid_loss": float("inf"),
+            "best_valid_ter": float("inf"),
             "best_train_epoch": -1,
             "best_valid_epoch": -1,
+            "best_valid_ter_epoch": -1,
             "batch_idx_train": 0,
             "log_interval": 50,
             "reset_interval": 200,
@@ -800,6 +927,9 @@ def get_model(params: AttributeDict) -> nn.Module:
         use_transducer=params.use_transducer,
         use_ctc=params.use_ctc,
         use_attention_decoder=params.use_attention_decoder,
+        ctc_loss_type=getattr(params, "ctc_loss_type", "ctc"),
+        label_prior_scale=getattr(params, "label_prior_scale", 0.3),
+        label_prior_momentum=getattr(params, "label_prior_momentum", 0.9),
     )
     return model
 
@@ -856,18 +986,95 @@ def load_checkpoint_if_available(
     keys = [
         "best_train_epoch",
         "best_valid_epoch",
+        "best_valid_ter_epoch",
         "batch_idx_train",
         "best_train_loss",
         "best_valid_loss",
+        "best_valid_ter",
     ]
     for k in keys:
-        params[k] = saved_params[k]
+        params[k] = saved_params.get(k, params[k])
+
+    if "best_valid_ter" not in saved_params:
+        metrics_path = Path(params.exp_dir) / "valid_metrics.jsonl"
+        if metrics_path.is_file():
+            history = [json.loads(line) for line in metrics_path.read_text().splitlines()]
+            history = [row for row in history if "token_error_rate" in row]
+            if history:
+                best = min(history, key=lambda row: row["token_error_rate"])
+                params.best_valid_ter = best["token_error_rate"]
+                params.best_valid_ter_epoch = best["epoch"]
 
     if params.start_batch > 0:
         if "cur_epoch" in saved_params:
             params["start_epoch"] = saved_params["cur_epoch"]
 
     return saved_params
+
+
+def load_init_checkpoint(
+    checkpoint_path: str,
+    model: nn.Module,
+    module_prefixes: str = "",
+    strict: bool = False,
+) -> None:
+    """Load compatible parameters without optimizer or scheduler state."""
+    logging.info("Initializing model from %s", checkpoint_path)
+    try:
+        checkpoint = torch.load(
+            checkpoint_path, map_location="cpu", weights_only=False
+        )
+    except TypeError:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu")
+
+    source = checkpoint.get("model", checkpoint)
+    if not isinstance(source, dict):
+        raise TypeError(f"Unsupported initialization checkpoint: {type(source)}")
+    if source and next(iter(source)).startswith("module."):
+        source = {key.removeprefix("module."): value for key, value in source.items()}
+
+    prefixes = tuple(
+        prefix.strip() for prefix in module_prefixes.split(",") if prefix.strip()
+    )
+    target = model.state_dict()
+    selected = {
+        key: value
+        for key, value in source.items()
+        if not prefixes or key.startswith(prefixes)
+    }
+    compatible = {
+        key: value
+        for key, value in selected.items()
+        if key in target and target[key].shape == value.shape
+    }
+    unexpected = sorted(set(selected) - set(target))
+    mismatched = sorted(
+        key
+        for key in selected.keys() & target.keys()
+        if selected[key].shape != target[key].shape
+    )
+    expected = {
+        key for key in target if not prefixes or key.startswith(prefixes)
+    }
+    missing = sorted(expected - set(compatible))
+    if strict and (unexpected or mismatched or missing):
+        raise RuntimeError(
+            "Strict initialization failed: "
+            f"missing={missing}, unexpected={unexpected}, mismatched={mismatched}"
+        )
+    if not compatible:
+        raise RuntimeError("Initialization checkpoint has no compatible parameters")
+
+    model.load_state_dict(compatible, strict=False)
+    logging.info(
+        "Initialized %s/%s selected tensors; missing=%s unexpected=%s "
+        "shape_mismatch=%s",
+        len(compatible),
+        len(selected),
+        missing,
+        unexpected,
+        mismatched,
+    )
 
 
 def save_checkpoint(
@@ -918,6 +1125,9 @@ def save_checkpoint(
     if params.best_valid_epoch == params.cur_epoch:
         best_valid_filename = params.exp_dir / "best-valid-loss.pt"
         copyfile(src=filename, dst=best_valid_filename)
+    if params.best_valid_ter_epoch == params.cur_epoch:
+        best_ter_filename = params.exp_dir / "best-valid-ter.pt"
+        copyfile(src=filename, dst=best_ter_filename)
 
 
 diacritic_pattern = re.compile(r'[ʰʲʷʼː˞ˠˤ̥̃̚	̴̩̪	̺]')
@@ -1062,19 +1272,71 @@ def compute_loss(
     return loss, info
 
 
+def _edit_counts(ref, hyp) -> Counter:
+    rows, cols = len(ref) + 1, len(hyp) + 1
+    dp = [[0] * cols for _ in range(rows)]
+    back = [[None] * cols for _ in range(rows)]
+    for i in range(1, rows):
+        dp[i][0], back[i][0] = i, "D"
+    for j in range(1, cols):
+        dp[0][j], back[0][j] = j, "I"
+    for i in range(1, rows):
+        for j in range(1, cols):
+            if ref[i - 1] == hyp[j - 1]:
+                dp[i][j], back[i][j] = dp[i - 1][j - 1], "C"
+                continue
+            choices = (
+                (dp[i - 1][j - 1] + 1, "S"),
+                (dp[i - 1][j] + 1, "D"),
+                (dp[i][j - 1] + 1, "I"),
+            )
+            dp[i][j], back[i][j] = min(choices, key=lambda item: item[0])
+    counts = Counter()
+    i, j = len(ref), len(hyp)
+    while i or j:
+        op = back[i][j]
+        counts[op] += 1
+        if op in ("C", "S"):
+            i -= 1
+            j -= 1
+        elif op == "D":
+            i -= 1
+        else:
+            j -= 1
+    return counts
+
+
 def compute_validation_loss(
     params: AttributeDict,
     model: Union[nn.Module, DDP],
     sp: spm.SentencePieceProcessor,
     valid_dl: torch.utils.data.DataLoader,
     world_size: int = 1,
-) -> MetricsTracker:
+) -> Tuple[MetricsTracker, Dict[str, float]]:
     """Run the validation process."""
     model.eval()
 
     tot_loss = MetricsTracker()
+    token_errors = 0
+    ref_tokens = 0
+    exact_utterances = 0
+    utterances = 0
+    substitutions = 0
+    deletions = 0
+    insertions = 0
+    hyp_tokens = 0
+    blank_frames = 0
+    decoded_frames = 0
 
-    for batch_idx, batch in enumerate(valid_dl):
+    valid_iter = tqdm(
+        valid_dl,
+        desc=f"Epoch {params.cur_epoch}/{params.num_epochs} valid",
+        unit="batch",
+        dynamic_ncols=True,
+        leave=False,
+        disable=not params.show_progress or params.rank != 0,
+    )
+    for batch_idx, batch in enumerate(valid_iter):
         loss, loss_info = compute_loss(
             params=params,
             model=model,
@@ -1084,16 +1346,94 @@ def compute_validation_loss(
         )
         assert loss.requires_grad is False
         tot_loss = tot_loss + loss_info
+        if params.valid_decode:
+            raw_model = model.module if isinstance(model, DDP) else model
+            feature = batch["inputs"].to(next(raw_model.parameters()).device)
+            feature_lens = batch["supervisions"]["num_frames"].to(feature.device)
+            encoder_out, encoder_out_lens = raw_model.forward_encoder(
+                feature, feature_lens
+            )
+            ctc_output = raw_model.ctc_output(encoder_out)
+            hypotheses = ctc_greedy_search(
+                ctc_output, encoder_out_lens, blank_id=params.blank_id
+            )
+            best_tokens = ctc_output.argmax(dim=-1)
+            for token_row, length in zip(best_tokens, encoder_out_lens):
+                valid_tokens = token_row[: int(length)]
+                blank_frames += (valid_tokens == params.blank_id).sum().item()
+                decoded_frames += int(length)
+            references = sp.encode(
+                batch["supervisions"]["text"], out_type=int
+            )
+            for reference, hypothesis in zip(references, hypotheses):
+                counts = _edit_counts(reference, hypothesis)
+                errors = counts["S"] + counts["D"] + counts["I"]
+                token_errors += errors
+                ref_tokens += len(reference)
+                hyp_tokens += len(hypothesis)
+                substitutions += counts["S"]
+                deletions += counts["D"]
+                insertions += counts["I"]
+                exact_utterances += int(errors == 0)
+                utterances += 1
+        valid_iter.set_postfix(
+            loss=f'{tot_loss["loss"] / max(tot_loss["frames"], 1):.5f}',
+            ter=(
+                f'{100.0 * token_errors / max(ref_tokens, 1):.2f}%'
+                if params.valid_decode
+                else "off"
+            ),
+            blank=(
+                f'{100.0 * blank_frames / max(decoded_frames, 1):.1f}%'
+                if params.valid_decode
+                else "off"
+            ),
+        )
 
     if world_size > 1:
         tot_loss.reduce(loss.device)
+        decode_counts = torch.tensor(
+            [token_errors, ref_tokens, exact_utterances, utterances,
+             substitutions, deletions, insertions, hyp_tokens,
+             blank_frames, decoded_frames],
+            dtype=torch.long,
+            device=loss.device,
+        )
+        torch.distributed.all_reduce(decode_counts)
+        (token_errors, ref_tokens, exact_utterances, utterances,
+         substitutions, deletions, insertions, hyp_tokens,
+         blank_frames, decoded_frames) = decode_counts.tolist()
 
     loss_value = tot_loss["loss"] / tot_loss["frames"]
     if loss_value < params.best_valid_loss:
         params.best_valid_epoch = params.cur_epoch
         params.best_valid_loss = loss_value
 
-    return tot_loss
+    decode_metrics = {
+        "token_error_rate": 100.0 * token_errors / max(ref_tokens, 1),
+        "exact_match_rate": 100.0 * exact_utterances / max(utterances, 1),
+        "token_errors": token_errors,
+        "ref_tokens": ref_tokens,
+        "utterances": utterances,
+        "substitution_rate": 100.0 * substitutions / max(ref_tokens, 1),
+        "deletion_rate": 100.0 * deletions / max(ref_tokens, 1),
+        "insertion_rate": 100.0 * insertions / max(ref_tokens, 1),
+        "hyp_ref_length_ratio": hyp_tokens / max(ref_tokens, 1),
+        "blank_frame_rate": 100.0 * blank_frames / max(decoded_frames, 1),
+    }
+    if params.valid_decode and decode_metrics["token_error_rate"] < params.best_valid_ter:
+        params.best_valid_ter = decode_metrics["token_error_rate"]
+        params.best_valid_ter_epoch = params.cur_epoch
+    if params.rank == 0:
+        history_metrics = decode_metrics if params.valid_decode else {}
+        with (Path(params.exp_dir) / "valid_metrics.jsonl").open("a") as stream:
+            stream.write(json.dumps({
+                "epoch": params.cur_epoch,
+                "global_batch": params.batch_idx_train,
+                "valid_loss": loss_value,
+                **history_metrics,
+            }) + "\n")
+    return tot_loss, decode_metrics
 
 
 def train_one_epoch(
@@ -1158,7 +1498,17 @@ def train_one_epoch(
             rank=0,
         )
 
-    for batch_idx, batch in enumerate(train_dl):
+    train_iter = tqdm(
+        train_dl,
+        total=params.epoch_batches_hint or None,
+        desc=f"Epoch {params.cur_epoch}/{params.num_epochs} train",
+        unit="batch",
+        dynamic_ncols=True,
+        disable=not params.show_progress or rank != 0,
+    )
+    for batch_idx, batch in enumerate(train_iter):
+        if params.max_train_batches > 0 and batch_idx >= params.max_train_batches:
+            break
         if batch_idx % 10 == 0:
             set_batch_count(model, get_adjusted_batch_count(params))
 
@@ -1178,6 +1528,18 @@ def train_one_epoch(
                 )
             # summary stats
             tot_loss = (tot_loss * (1 - 1 / params.reset_interval)) + loss_info
+            memory_gb = (
+                torch.cuda.max_memory_allocated() / (1024 ** 3)
+                if torch.cuda.is_available()
+                else 0.0
+            )
+            train_iter.set_postfix(
+                loss=f'{loss_info["loss"] / max(loss_info["frames"], 1):.5f}',
+                avg=f'{tot_loss["loss"] / max(tot_loss["frames"], 1):.5f}',
+                bs=batch_size,
+                lr=f'{max(scheduler.get_last_lr()):.2e}',
+                peak_gb=f'{memory_gb:.1f}',
+            )
 
             # NOTE: We use reduction==sum and loss is computed over utterances
             # in the batch and there is no normalization to it so far.
@@ -1283,9 +1645,13 @@ def train_one_epoch(
                         {"train/grad_scale":cur_grad_scale}, params.batch_idx_train
                     )
 
-        if batch_idx % params.valid_interval == 0 and not params.print_diagnostics:
+        if (
+            params.valid_every_epochs == 0
+            and params.batch_idx_train % params.valid_interval == 0
+            and not params.print_diagnostics
+        ):
             logging.info("Computing validation loss")
-            valid_info = compute_validation_loss(
+            valid_info, valid_decode = compute_validation_loss(
                 params=params,
                 model=model,
                 sp=sp,
@@ -1294,6 +1660,25 @@ def train_one_epoch(
             )
             model.train()
             logging.info(f"Epoch {params.cur_epoch}, validation: {valid_info}")
+            if params.valid_decode:
+                logging.info(
+                    "EPOCH_SUMMARY epoch=%s dev_TER=%.2f%% S=%.2f%% D=%.2f%% "
+                    "I=%.2f%% blank=%.2f%% len_ratio=%.3f exact=%.2f%% "
+                    "best_TER=%.2f%%@epoch%s edits=%s ref_tokens=%s utts=%s",
+                    params.cur_epoch,
+                    valid_decode["token_error_rate"],
+                    valid_decode["substitution_rate"],
+                    valid_decode["deletion_rate"],
+                    valid_decode["insertion_rate"],
+                    valid_decode["blank_frame_rate"],
+                    valid_decode["hyp_ref_length_ratio"],
+                    valid_decode["exact_match_rate"],
+                    params.best_valid_ter,
+                    params.best_valid_ter_epoch,
+                    valid_decode["token_errors"],
+                    valid_decode["ref_tokens"],
+                    valid_decode["utterances"],
+                )
             logging.info(
                 f"Maximum memory allocated so far is {torch.cuda.max_memory_allocated()//1000000}MB"
             )
@@ -1301,6 +1686,19 @@ def train_one_epoch(
             if params.wandb and rank == 0:
                 for k,v in valid_info.norm_items():
                     wandb.log({f"valid/{k}":v}, params.batch_idx_train)
+                if params.valid_decode:
+                    wandb.log(
+                        {
+                            "valid/token_error_rate": valid_decode["token_error_rate"],
+                            "valid/exact_match_rate": valid_decode["exact_match_rate"],
+                            "valid/substitution_rate": valid_decode["substitution_rate"],
+                            "valid/deletion_rate": valid_decode["deletion_rate"],
+                            "valid/insertion_rate": valid_decode["insertion_rate"],
+                            "valid/blank_frame_rate": valid_decode["blank_frame_rate"],
+                            "valid/hyp_ref_length_ratio": valid_decode["hyp_ref_length_ratio"],
+                        },
+                        params.batch_idx_train,
+                    )
                 
             
 
@@ -1374,6 +1772,8 @@ def train_one_epoch_mixed(
         )
 
     for batch_idx, (batch, unsup_batch) in enumerate(zip(train_dl,train_unsup_dl)):
+        if params.max_train_batches > 0 and batch_idx >= params.max_train_batches:
+            break
         if batch_idx % 10 == 0:
             set_batch_count(model, get_adjusted_batch_count(params))
 
@@ -1513,9 +1913,13 @@ def train_one_epoch_mixed(
                         {"train/grad_scale":cur_grad_scale}, params.batch_idx_train
                     )
 
-        if batch_idx % params.valid_interval == 0 and not params.print_diagnostics:
+        if (
+            params.valid_every_epochs == 0
+            and params.batch_idx_train % params.valid_interval == 0
+            and not params.print_diagnostics
+        ):
             logging.info("Computing validation loss")
-            valid_info = compute_validation_loss(
+            valid_info, valid_decode = compute_validation_loss(
                 params=params,
                 model=model,
                 sp=sp,
@@ -1524,6 +1928,13 @@ def train_one_epoch_mixed(
             )
             model.train()
             logging.info(f"Epoch {params.cur_epoch}, validation: {valid_info}")
+            if params.valid_decode:
+                logging.info(
+                    "Epoch %s, dev_TER=%.2f%%, dev_exact=%.2f%%",
+                    params.cur_epoch,
+                    valid_decode["token_error_rate"],
+                    valid_decode["exact_match_rate"],
+                )
             logging.info(
                 f"Maximum memory allocated so far is {torch.cuda.max_memory_allocated()//1000000}MB"
             )
@@ -1554,14 +1965,40 @@ def run(rank, world_size, args):
     """
     params = get_params()
     params.update(vars(args))
+    params.rank = rank
+    if params.verbose:
+        params.log_interval = 1
+    if params.ctc_loss_type == "auto":
+        params.ctc_loss_type = "crctc" if params.use_cr_ctc else "ctc"
+    else:
+        params.use_cr_ctc = params.ctc_loss_type in ("crctc", "crottc")
+    if params.ctc_loss_type != "ctc" and (
+        not params.use_ctc or params.use_transducer
+    ):
+        raise ValueError(
+            f"{params.ctc_loss_type} requires --use-ctc true and "
+            "--use-transducer false"
+        )
     params.print_diagnostics = False
     params.total_flops = 0.0
 
     fix_random_seed(params.seed)
+    torchrun_mode = world_size > 1 and "RANK" in os.environ
+    local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
     if world_size > 1:
-        setup_dist(rank, world_size, params.master_port)
+        setup_dist(
+            rank,
+            world_size,
+            params.master_port,
+            use_ddp_launch=torchrun_mode,
+        )
 
     setup_logger(f"{params.exp_dir}/log/log-train")
+    log_filter = _ZipformerLogFilter(params.log_zipformer_internals)
+    for handler in logging.getLogger("").handlers:
+        handler.addFilter(log_filter)
     logging.info("Training started")
     
     if params.wandb and rank == 0:
@@ -1569,7 +2006,7 @@ def run(rank, world_size, args):
 
     device = torch.device("cpu")
     if torch.cuda.is_available():
-        device = torch.device("cuda", rank)
+        device = torch.device("cuda", local_rank)
     logging.info(f"Device: {device}")
 
     sp = spm.SentencePieceProcessor()
@@ -1592,6 +2029,18 @@ def run(rank, world_size, args):
 
     logging.info("About to create model")
     model = get_model(params)
+
+    if params.init_checkpoint:
+        if params.start_epoch != 1 or params.start_batch != 0:
+            raise ValueError(
+                "--init-checkpoint cannot be combined with checkpoint resume"
+            )
+        load_init_checkpoint(
+            checkpoint_path=params.init_checkpoint,
+            model=model,
+            module_prefixes=params.init_modules,
+            strict=params.init_strict,
+        )
 
     num_param = sum([p.numel() for p in model.parameters()])
     logging.info(f"Number of model parameters: {num_param}")
@@ -1617,7 +2066,14 @@ def run(rank, world_size, args):
     model.to(device)
     if world_size > 1:
         logging.info("Using DDP")
-        model = DDP(model, device_ids=[rank], find_unused_parameters=True)
+        # Label-prior statistics are accumulated per rank and all-reduced at
+        # epoch end; broadcasting buffers every forward would overwrite them.
+        model = DDP(
+            model,
+            device_ids=[local_rank],
+            find_unused_parameters=True,
+            broadcast_buffers=False,
+        )
 
     optimizer = ScaledAdam(
         get_parameter_groups_with_lrs(model, lr=params.base_lr, include_names=True),
@@ -1650,7 +2106,11 @@ def run(rank, world_size, args):
 
     librispeech = MultilingualAsrDataModule(args)
 
-    if params.full_libri:
+    if params.train_shar_dir:
+        train_cuts = librispeech.cuts_from_shar_dirs(
+            params.train_shar_dir, shuffle=True
+        )
+    elif params.full_libri:
         train_cuts = librispeech.train_all_shuf_cuts()
 
         # previously we used the following code to load all training cuts,
@@ -1681,13 +2141,23 @@ def run(rank, world_size, args):
         train_cuts, sampler_state_dict=sampler_state_dict
     )
     if params.use_unsup_cr_ctc:
-        train_unsup_cuts = librispeech.train_all_unsup_cuts()
+        if params.unsup_shar_dir:
+            train_unsup_cuts = librispeech.cuts_from_shar_dirs(
+                params.unsup_shar_dir, shuffle=True
+            )
+        else:
+            train_unsup_cuts = librispeech.train_all_unsup_cuts()
         train_unsup_dl = librispeech.train_dataloaders(
-        train_unsup_cuts, sampler_state_dict=sampler_state_dict
-    )
+            train_unsup_cuts, sampler_state_dict=sampler_state_dict
+        )
 
-    valid_cuts = librispeech.dev_clean_cuts()
-    valid_cuts += librispeech.dev_other_cuts()
+    if params.valid_shar_dir:
+        valid_cuts = librispeech.cuts_from_shar_dirs(
+            params.valid_shar_dir, shuffle=False
+        )
+    else:
+        valid_cuts = librispeech.dev_clean_cuts()
+        valid_cuts += librispeech.dev_other_cuts()
     valid_dl = librispeech.valid_dataloaders(valid_cuts)
 
     '''
@@ -1753,6 +2223,48 @@ def run(rank, world_size, args):
         if params.print_diagnostics:
             #diagnostic.print_diagnostics()
             break
+
+        if (
+            params.valid_every_epochs > 0
+            and epoch % params.valid_every_epochs == 0
+        ):
+            logging.info("Computing end-of-epoch validation")
+            valid_info, valid_decode = compute_validation_loss(
+                params=params,
+                model=model,
+                sp=sp,
+                valid_dl=valid_dl,
+                world_size=world_size,
+            )
+            model.train()
+            logging.info("Epoch %s, validation: %s", epoch, valid_info)
+            if params.valid_decode:
+                logging.info(
+                    "EPOCH_SUMMARY epoch=%s dev_TER=%.2f%% S=%.2f%% D=%.2f%% "
+                    "I=%.2f%% blank=%.2f%% len_ratio=%.3f exact=%.2f%% "
+                    "best_TER=%.2f%%@epoch%s edits=%s ref_tokens=%s utts=%s",
+                    epoch,
+                    valid_decode["token_error_rate"],
+                    valid_decode["substitution_rate"],
+                    valid_decode["deletion_rate"],
+                    valid_decode["insertion_rate"],
+                    valid_decode["blank_frame_rate"],
+                    valid_decode["hyp_ref_length_ratio"],
+                    valid_decode["exact_match_rate"],
+                    params.best_valid_ter,
+                    params.best_valid_ter_epoch,
+                    valid_decode["token_errors"],
+                    valid_decode["ref_tokens"],
+                    valid_decode["utterances"],
+                )
+            logging.info(
+                "Maximum memory allocated so far is %sMB",
+                torch.cuda.max_memory_allocated() // 1000000,
+            )
+
+        raw_model = model.module if isinstance(model, DDP) else model
+        if raw_model.finalize_label_priors():
+            logging.info("Updated EMA label priors after epoch %s", epoch)
 
         save_checkpoint(
             params=params,
@@ -1853,6 +2365,13 @@ def main():
     args.exp_dir = Path(args.exp_dir)
     
     
+    torchrun_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if torchrun_world_size > 1:
+        world_size = torchrun_world_size
+        rank = int(os.environ["RANK"])
+        run(rank=rank, world_size=world_size, args=args)
+        return
+
     world_size = args.world_size
     assert world_size >= 1
     if world_size > 1:

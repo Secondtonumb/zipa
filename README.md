@@ -195,7 +195,12 @@ cuts_full = CutSet.from_shar(
 ```
 
 ## Training
-You might need to modify some paths in the `data_module.py` to point to your local data. 
+Local datasets can be selected with `--train-shar-dir`, `--valid-shar-dir`,
+and `--unsup-shar-dir`; no source-code path edits are required.
+For local SHAR paths, one-batch smoke tests, and the IF-MDD loss variants
+(`ctc`, `ctc_label_prior`, `ottc`, `crctc`, and `crottc`), see
+[`LOCAL_TRAINING.md`](LOCAL_TRAINING.md).
+
 Training a Zipformer-Large CRCTC model
 
 ```
@@ -219,4 +224,3 @@ python zipformer_crctc/train.py --world-size 2 --num-epochs 2 --start-epoch 1 --
 --decoder-dim 1024 --joiner-dim 1024 --query-head-dim 64 --value-head-dim 48 --num-heads 6,6,6,8,6,6 \
 --num-buckets 8 --num-workers 4 --unsup-cr-ctc-loss-scale 0.5 --use-unsup-cr-ctc True --remove-diacritics True
 ```
-

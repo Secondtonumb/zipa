@@ -111,7 +111,8 @@ class ZIPA_CTC(nn.Module):
         super().__init__()
         
         self.encoder = get_model(params)
-        self.encoder.load_state_dict(torch.load(params.model_path),strict=True)
+        state_dict = torch.load(params.model_path, map_location=params.device)
+        self.encoder.load_state_dict(state_dict, strict=True)
         self.encoder.to(params.device)
         self.encoder.eval()
         
