@@ -170,3 +170,24 @@ cython_debug/
 # PyPI configuration file
 .pypirc
 checkpoints/
+
+# Local research data, dependencies, and experiment outputs
+.deps/
+data/
+icefall/
+zipformer/
+artifacts/
+audio_samples/
+notebooks/
+reports/
+run_logs/
+storage_cleanup_manifests/
+
+# Scheduler logs and local scratch/audit files
+*.o[0-9]*
+*.e[0-9]*
+tmp_*.txt
+image.png
+
+# Per-server path configuration
+run_scripts/zipa/server_env.sh
