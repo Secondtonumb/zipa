@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=1:mpiprocs=1
+#PBS -l walltime=00:10:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -o /work/gm64/m64000/zipa/run_logs/pbs_stdout
+#PBS -N zipa_e_sum
+
+set -euo pipefail
+
+ZIPA_ROOT=/work/gm64/m64000/zipa
+EXP_DIR="${ZIPA_ROOT}/zipformer/exp/ipapackpp_all_large_final_ottc_d1600_nb128_resume12000"
+PYTHON_BIN=/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/bin/python
+EPOCH="${EPOCH:-}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-${EXP_DIR}/paper-eval-epoch-${EPOCH:?Set EPOCH or OUTPUT_ROOT}}"
+MODEL_LABEL="${MODEL_LABEL:-OTTC-large-epoch-${EPOCH:-custom}}"
+
+cd "${ZIPA_ROOT}"
+"${PYTHON_BIN}" scripts/summarize_zipa_paper_eval.py \
+  "${OUTPUT_ROOT}" \
+  --model-label "${MODEL_LABEL}"

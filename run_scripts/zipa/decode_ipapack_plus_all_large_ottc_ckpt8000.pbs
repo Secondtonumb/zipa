@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=12:00:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -N zipa_all_dec8k
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+PYTHON_BIN="${PYTHON_BIN:-/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/bin/python}"
+CHECKPOINT="${CHECKPOINT:-${ZIPA_ROOT}/zipformer/exp/ipapackpp_all_large_ottc_init_crctc500k_4gpu_20ep/checkpoint-8000.pt}"
+OUTPUT_DIR="${OUTPUT_DIR:-${ZIPA_ROOT}/zipformer/exp/ipapackpp_all_large_ottc_init_crctc500k_4gpu_20ep/decode-dev-checkpoint-8000}"
+
+cd "${ZIPA_ROOT}"
+export LD_LIBRARY_PATH="/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/lib:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="${ZIPA_ROOT}/icefall:${PYTHONPATH:-}"
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+export PYTHONUNBUFFERED=1
+
+args=(
+  scripts/decode_ipapack_shar_checkpoint.py
+  --checkpoint "${CHECKPOINT}"
+  --output-dir "${OUTPUT_DIR}"
+  --bpe-model "${ZIPA_ROOT}/ipa_simplified/unigram_127.model"
+  --max-duration "${MAX_DURATION:-120}"
+  --num-workers "${NUM_WORKERS:-1}"
+  --device cuda
+  --use-fp16
+  --panphon-site-packages "${ZIPA_ROOT}/.deps/panphon_site"
+)
+if [[ -n "${SHAR_DIRS:-}" ]]; then
+  args+=(--shar-dir "${SHAR_DIRS}")
+fi
+if [[ "${MAX_CUTS:-0}" -gt 0 ]]; then
+  args+=(--max-cuts "${MAX_CUTS}")
+fi
+if [[ "${OVERWRITE:-0}" == "1" ]]; then
+  args+=(--overwrite)
+fi
+
+"${PYTHON_BIN}" "${args[@]}"

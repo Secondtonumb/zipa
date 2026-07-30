@@ -5,8 +5,8 @@ set -euo pipefail
 ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
 PYTHON_BIN="${PYTHON_BIN:-/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/bin/python}"
 CONDA_LIB="${CONDA_LIB:-/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/lib}"
-CHECKPOINT="${CHECKPOINT:-${ZIPA_ROOT}/zipformer/exp/ottc_small_l2arctic_ipa_init_zipa500k_5ep/epoch-5.pt}"
-OUTPUT_DIR="${OUTPUT_DIR:-${ZIPA_ROOT}/zipformer/exp/ottc_small_l2arctic_ipa_init_zipa500k_5ep/test_epoch5_greedy_16k}"
+CHECKPOINT="${CHECKPOINT:-${ZIPA_ROOT}/zipformer/exp/ottc_small_l2arctic_ipa_init_zipa500k_5ep/best-valid-ter.pt}"
+OUTPUT_DIR="${OUTPUT_DIR:-${ZIPA_ROOT}/zipformer/exp/ottc_small_l2arctic_ipa_init_zipa500k_5ep/test_best_valid_ter_greedy_16k}"
 
 export LD_LIBRARY_PATH="${CONDA_LIB}:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="${ZIPA_ROOT}/icefall:${PYTHONPATH:-}"

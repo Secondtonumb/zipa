@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=00:10:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -N zot_long_smoke
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+PYTHON_BIN="${PYTHON_BIN:-/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/bin/python}"
+EXP_DIR="${ZIPA_ROOT}/zipformer/exp/ipapackpp_all_large_final_ottc_scratch_2ep_gh200_d720"
+
+cd "${ZIPA_ROOT}"
+export LD_LIBRARY_PATH="/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/lib:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="${ZIPA_ROOT}/icefall:${PYTHONPATH:-}"
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+"${PYTHON_BIN}" scripts/smoke_long_batch_guard.py \
+  --checkpoint "${EXP_DIR}/checkpoint-12000.pt" \
+  --batch "${EXP_DIR}/batch-bdd640fb-0667-1ad1-1c80-317fa3b1799d.pt" \
+  --bpe-model "${ZIPA_ROOT}/ipa_simplified/unigram_127.model" \
+  --max-padded-duration 720 \
+  --quadratic-duration 40

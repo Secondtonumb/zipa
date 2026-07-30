@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=14:00:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -o /work/gm64/m64000/zipa/run_logs/pbs_stdout
+#PBS -N powsm_eval
+
+set -euo pipefail
+
+cd /work/gm64/m64000/zipa
+exec bash run_scripts/zipa/eval_powsm_group.sh

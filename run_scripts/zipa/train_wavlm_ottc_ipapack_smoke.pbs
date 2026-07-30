@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=01:00:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -N wavlm_ottc_ipa_smoke
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+cd "${ZIPA_ROOT}"
+
+export DATA_SCOPE="${DATA_SCOPE:-smoke}"
+export NUM_WORKERS="${NUM_WORKERS:-2}"
+export VALID_NUM_WORKERS="${VALID_NUM_WORKERS:-1}"
+export MAX_DURATION="${MAX_DURATION:-160}"
+export USE_FP16="${USE_FP16:-1}"
+
+bash run_scripts/zipa/train_wavlm_ottc_ipapack_interactive.sh

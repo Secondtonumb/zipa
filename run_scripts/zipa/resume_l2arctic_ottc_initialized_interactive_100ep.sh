@@ -16,7 +16,7 @@ export ZIPA_ROOT EXP_DIR
 export LOSS_TYPE=ottc
 export MODEL_SIZE=small
 export DATA_SCOPE=all
-export EPOCHS="${EPOCHS:-200}"
+export EPOCHS="${EPOCHS:-600}"
 export START_EPOCH="${START_EPOCH:-$((latest_epoch + 1))}"
 export GPUS="${GPUS:-1}"
 export MAX_TRAIN_BATCHES="${MAX_TRAIN_BATCHES:-0}"

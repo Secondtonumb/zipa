@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=01:00:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -o /work/gm64/m64000/zipa/run_logs/pbs_stdout
+#PBS -N zipa_en_decode
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+CHECKPOINT="${CHECKPOINT:?Set CHECKPOINT to the checkpoint to decode}"
+OUTPUT_DIR="${OUTPUT_DIR:?Set OUTPUT_DIR for decode results}"
+
+cd "${ZIPA_ROOT}"
+exec env \
+  ZIPA_ROOT="${ZIPA_ROOT}" \
+  CHECKPOINT="${CHECKPOINT}" \
+  OUTPUT_DIR="${OUTPUT_DIR}" \
+  MAX_DURATION="${MAX_DURATION:-320}" \
+  NUM_WORKERS="${NUM_WORKERS:-8}" \
+  OVERWRITE="${OVERWRITE:-1}" \
+  bash run_scripts/zipa/decode_english_dev_test_ckpt19000_interactive.sh

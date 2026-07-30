@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=00:05:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -N zipa_crns_pf_sm
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+PYTHON_BIN="${PYTHON_BIN:-/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/bin/python}"
+CHECKPOINT="${CHECKPOINT:-/work/gm64/m64000/IF-MDD/zipa_try/zipa-large-crctc-ns-800k/zipa_large_crctc_0.5_scale_800000_avg10.pth}"
+OUTPUT_DIR="${OUTPUT_DIR:-${ZIPA_ROOT}/zipformer/exp/public_zipa_large_crctc_ns_800k_ipapack_smoke}"
+
+cd "${ZIPA_ROOT}"
+export LD_LIBRARY_PATH="/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/lib:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="${ZIPA_ROOT}/icefall:${PYTHONPATH:-}"
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+export PYTHONUNBUFFERED=1
+
+"${PYTHON_BIN}" scripts/decode_ipapack_shar_checkpoint.py \
+  --checkpoint "${CHECKPOINT}" \
+  --public-model-size large \
+  --shar-dir "${ZIPA_ROOT}/data/ipapack_plus_all/ipapack_plus_2/librispeech_shar/test-clean" \
+  --output-dir "${OUTPUT_DIR}" \
+  --bpe-model "${ZIPA_ROOT}/ipa_simplified/unigram_127.model" \
+  --max-duration 60 \
+  --max-cuts 4 \
+  --num-workers 1 \
+  --device cuda \
+  --use-fp16 \
+  --panphon-site-packages "${ZIPA_ROOT}/.deps/panphon_site" \
+  --overwrite
+
+test -s "${OUTPUT_DIR}/hypotheses.jsonl"
+test -s "${OUTPUT_DIR}/per.txt"
+echo "SMOKE_OK"
+cat "${OUTPUT_DIR}/per.txt"

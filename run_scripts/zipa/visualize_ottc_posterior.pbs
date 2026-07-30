@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=00:20:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -o /work/gm64/m64000/zipa/run_logs/pbs_stdout
+#PBS -N zipa_ottc_viz
+
+set -euo pipefail
+
+ZIPA_ROOT=/work/gm64/m64000/zipa
+PYTHON_BIN=/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/bin/python
+EXP_DIR="${EXP_DIR:-${ZIPA_ROOT}/zipformer/exp/ipapackpp_all_large_final_ottc_d1600_nb128_resume12000}"
+EPOCH="${EPOCH:-6}"
+CUT_ID="${CUT_ID:-BAC009S0769W0229-234}"
+SHAR_DIR="${SHAR_DIR:-${ZIPA_ROOT}/data/ipapack_plus_all/ipapack_plus_2/aishell_shar/test}"
+OUTPUT_DIR="${OUTPUT_DIR:-${EXP_DIR}/visualizations/epoch-${EPOCH}}"
+
+cd "${ZIPA_ROOT}"
+export LD_LIBRARY_PATH="/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/lib:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="${ZIPA_ROOT}/icefall:${PYTHONPATH:-}"
+export OMP_NUM_THREADS=2
+export MKL_NUM_THREADS=2
+export OPENBLAS_NUM_THREADS=2
+export NUMEXPR_NUM_THREADS=2
+export PYTHONUNBUFFERED=1
+
+"${PYTHON_BIN}" scripts/visualize_zipa_ottc_posterior.py \
+  --checkpoint "${EXP_DIR}/epoch-${EPOCH}.pt" \
+  --shar-dir "${SHAR_DIR}" \
+  --output-dir "${OUTPUT_DIR}" \
+  --cut-id "${CUT_ID}" \
+  --device cuda \
+  --use-bf16 \
+  --num-workers 2

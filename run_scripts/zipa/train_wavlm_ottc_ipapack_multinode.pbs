@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=4:ncpus=16:mpiprocs=1
+#PBS -l walltime=24:00:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -N wavlm_ottc_ipa_all
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+cd "${ZIPA_ROOT}"
+
+ACTIVE_NODEFILE="${TMPDIR:-/tmp}/wavlm_ottc_ipapack_nodes_${PBS_JOBID}"
+awk '!seen[$0]++' "${PBS_NODEFILE:?PBS_NODEFILE is required}" > "${ACTIVE_NODEFILE}"
+NNODES="$(wc -l < "${ACTIVE_NODEFILE}")"
+MASTER_ADDR="$(head -1 "${ACTIVE_NODEFILE}")"
+NPROC_PER_NODE="${NPROC_PER_NODE:-1}"
+if [[ -z "${MASTER_PORT:-}" ]]; then
+  job_number="${PBS_JOBID%%.*}"
+  MASTER_PORT="$((30500 + job_number % 1000))"
+fi
+
+export ZIPA_ROOT NNODES MASTER_ADDR MASTER_PORT NPROC_PER_NODE
+export DATA_SCOPE="${DATA_SCOPE:-all}"
+export NUM_EPOCHS="${NUM_EPOCHS:-1}"
+export MAX_DURATION="${MAX_DURATION:-180}"
+export QUADRATIC_DURATION="${QUADRATIC_DURATION:-25}"
+export NUM_WORKERS="${NUM_WORKERS:-2}"
+export VALID_NUM_WORKERS="${VALID_NUM_WORKERS:-1}"
+export HEAD_LR="${HEAD_LR:-0.0002}"
+export WAVLM_LR="${WAVLM_LR:-0.00002}"
+export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
+export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
+export NCCL_NET="${NCCL_NET:-Socket}"
+export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-none}"
+
+echo "date=$(date -Is)"
+echo "pbs_jobid=${PBS_JOBID}"
+echo "nodes=${NNODES} nproc_per_node=${NPROC_PER_NODE} world_size=$((NNODES * NPROC_PER_NODE))"
+echo "master=${MASTER_ADDR}:${MASTER_PORT}"
+echo "data_scope=${DATA_SCOPE} epochs=${NUM_EPOCHS} max_duration_per_rank=${MAX_DURATION}"
+cat "${ACTIVE_NODEFILE}"
+
+unset OMPI_MCA_mca_base_env_list
+OMPI_ENV_LIST="ZIPA_ROOT;NNODES;MASTER_ADDR;MASTER_PORT;NPROC_PER_NODE;DATA_SCOPE;NUM_EPOCHS;MAX_DURATION;QUADRATIC_DURATION;NUM_WORKERS;VALID_NUM_WORKERS;HEAD_LR;WAVLM_LR;NCCL_DEBUG;NCCL_IB_DISABLE;NCCL_NET;NCCL_NET_PLUGIN"
+for name in EXP_DIR INIT_CHECKPOINT MAX_SHARDS MAX_TRAIN_BATCHES MAX_VALID_BATCHES ACCUM_GRAD USE_FP16 FREEZE_WAVLM RESUME LOG_INTERVAL SAVE_EVERY_BATCHES; do
+  if [[ -n "${!name:-}" ]]; then
+    export "${name}"
+    OMPI_ENV_LIST="${OMPI_ENV_LIST};${name}"
+  fi
+done
+export OMPI_MCA_mca_base_env_list="${OMPI_ENV_LIST}"
+
+mpirun -np "${NNODES}" \
+  --hostfile "${ACTIVE_NODEFILE}" \
+  --map-by ppr:1:node \
+  --bind-to none \
+  "${ZIPA_ROOT}/run_scripts/zipa/torchrun_wavlm_ottc_ipapack_node.sh"
+
+echo "done=$(date -Is)"

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=4:mpiprocs=1:mem=32gb
+#PBS -l walltime=01:00:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -o /work/gm64/m64000/zipa/run_logs/pbs_stdout
+#PBS -N zipa_avg10
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+EXP_DIR="${EXP_DIR:-${ZIPA_ROOT}/zipformer/exp/ipapackpp_all_large_final_ottc_d1600_nb128_resume12000}"
+OUTPUT_CHECKPOINT="${OUTPUT_CHECKPOINT:-${EXP_DIR}/epoch-1-10-avg10.pt}"
+PYTHON_BIN="${PYTHON_BIN:-/work/gm64/m64000/miniforge3/envs/sb_k2_cuda/bin/python}"
+
+checkpoints=()
+for epoch in $(seq 1 10); do
+  checkpoints+=("${EXP_DIR}/epoch-${epoch}.pt")
+done
+
+cd "${ZIPA_ROOT}"
+"${PYTHON_BIN}" scripts/average_icefall_checkpoints.py \
+  --output "${OUTPUT_CHECKPOINT}" \
+  "${checkpoints[@]}"

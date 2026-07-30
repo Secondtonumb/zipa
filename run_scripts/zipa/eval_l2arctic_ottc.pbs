@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+#PBS -j oe
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+CHECKPOINT="${CHECKPOINT:-${ZIPA_ROOT}/zipformer/exp/ottc_small_l2arctic_ipa_init_zipa500k_5ep/best-valid-ter.pt}"
+OUTPUT_DIR="${OUTPUT_DIR:-${ZIPA_ROOT}/zipformer/exp/ottc_small_l2arctic_ipa_init_zipa500k_5ep/test_best_valid_ter_greedy_16k}"
+
+cd "${ZIPA_ROOT}"
+CHECKPOINT="${CHECKPOINT}" OUTPUT_DIR="${OUTPUT_DIR}" \
+  bash run_scripts/zipa/test_l2arctic_ottc_interactive.sh

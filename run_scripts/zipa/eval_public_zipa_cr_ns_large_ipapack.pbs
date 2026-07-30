@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=12:00:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -N zipa_crns_pfer
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+cd "${ZIPA_ROOT}"
+exec bash run_scripts/zipa/eval_public_zipa_cr_ns_large_ipapack_interactive.sh

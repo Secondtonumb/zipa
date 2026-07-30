@@ -21,6 +21,7 @@ sys.path.insert(0, str(ZIPA_ROOT / "icefall"))
 
 from icefall.decode import ctc_greedy_search  # noqa: E402
 from icefall.utils import AttributeDict  # noqa: E402
+from score_phone_predictions import write_phone_scores  # noqa: E402
 from train import get_model  # noqa: E402
 
 
@@ -315,6 +316,10 @@ def main() -> None:
             reference = " ".join(row["ref_phones"])
             hypothesis = " ".join(row["hyp_phones"])
             stream.write(f'{row["cut_id"]}\t{reference}\t{hypothesis}\n')
+    per_score_summary = write_phone_scores(rows, args.output_dir)
+    summary["mpd_eval_v4_style_per"] = per_score_summary["per"]
+    summary["per_score_outputs"] = per_score_summary["outputs"]
+    summary["sclite_command"] = per_score_summary["sclite_command"]
     (args.output_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
     )

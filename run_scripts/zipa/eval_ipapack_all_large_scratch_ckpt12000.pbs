@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+#PBS -q regular-g
+#PBS -l select=1:ncpus=16:mpiprocs=1
+#PBS -l walltime=02:00:00
+#PBS -W group_list=gm64
+#PBS -j oe
+#PBS -N d12k_ipapack
+
+set -euo pipefail
+
+ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
+export CHECKPOINT="${ZIPA_ROOT}/zipformer/exp/ipapackpp_all_large_final_ottc_scratch_2ep_gh200_d720/checkpoint-12000.pt"
+export OUTPUT_DIR="${ZIPA_ROOT}/zipformer/exp/ipapackpp_all_large_final_ottc_scratch_2ep_gh200_d720/decode-ipapack-test-checkpoint-12000"
+export MODEL_LABEL="IPAPACKPP-ALL-LARGE-OTTC-SCRATCH-CKPT12000"
+export MAX_DURATION=120
+export NUM_WORKERS=1
+
+cd "${ZIPA_ROOT}"
+exec bash run_scripts/zipa/eval_en_cv_libri_ottc_epoch16_ipapack_interactive.sh
