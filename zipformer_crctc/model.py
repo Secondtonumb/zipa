@@ -24,9 +24,12 @@ import torch.nn as nn
 from encoder_interface import EncoderInterface
 from ifmdd_losses import (
     CTCLossWithLabelPriors,
+    batched_ordered_multilabel_loss,
     batched_ottc_loss_bucketized,
+    expand_subphonetic_targets,
     make_ottc_inputs,
     pad_flat_targets,
+    topology_forward_sum_loss,
 )
 from scaling import ScaledLinear
 
@@ -52,6 +55,10 @@ class AsrModel(nn.Module):
         ctc_loss_type: str = "ctc",
         label_prior_scale: float = 0.3,
         label_prior_momentum: float = 0.9,
+        intermediate_ottc_position: str = "none",
+        subphonetic_topology: str = "s3_t2_star_star",
+        topology_forward_scale: float = 1.0,
+        diacritic_head_num_labels: int = 0,
     ):
         """A joint CTC & Transducer ASR model.
 
@@ -96,6 +103,9 @@ class AsrModel(nn.Module):
 
         self.encoder_embed = encoder_embed
         self.encoder = encoder
+        self.intermediate_ottc_position = intermediate_ottc_position
+        self.intermediate_ottc_stack_idx = -1
+        self.intermediate_ottc_layer_idx = -1
 
         self.use_transducer = use_transducer
         if use_transducer:
@@ -119,14 +129,22 @@ class AsrModel(nn.Module):
 
         self.use_ctc = use_ctc
         self.ctc_loss_type = ctc_loss_type
+        self.subphonetic_topology = subphonetic_topology
+        self.topology_forward_scale = float(topology_forward_scale)
+        self.diacritic_head_num_labels = int(diacritic_head_num_labels)
         if use_ctc:
             # Modules for CTC head
+            ctc_output_size = (
+                1 + (vocab_size - 1) * 3
+                if ctc_loss_type == "subphonetic_ottc"
+                else vocab_size
+            )
             self.ctc_output = nn.Sequential(
                 nn.Dropout(p=0.1),
-                nn.Linear(encoder_dim, vocab_size),
+                nn.Linear(encoder_dim, ctc_output_size),
                 nn.LogSoftmax(dim=-1),
             )
-            if ctc_loss_type in ("ottc", "crottc"):
+            if ctc_loss_type in ("ottc", "crottc", "subphonetic_ottc"):
                 self.ctc_weight_output = nn.Linear(encoder_dim, 1)
             if ctc_loss_type == "ctc_label_prior":
                 self.ctc_label_prior_loss = CTCLossWithLabelPriors(
@@ -135,6 +153,44 @@ class AsrModel(nn.Module):
                     prior_scaling_factor=label_prior_scale,
                     prior_momentum=label_prior_momentum,
                 )
+            if self.diacritic_head_num_labels > 0:
+                if ctc_loss_type != "ottc":
+                    raise ValueError(
+                        "The diacritic multilabel head currently requires OTTC"
+                    )
+                self.diacritic_output = nn.Linear(
+                    encoder_dim, self.diacritic_head_num_labels
+                )
+
+        if intermediate_ottc_position != "none":
+            if not use_ctc or ctc_loss_type not in ("ctc", "crctc"):
+                raise ValueError(
+                    "Intermediate OTTC requires a final CTC or CR-CTC objective: "
+                    "use_ctc=True and ctc_loss_type in {'ctc','crctc'}"
+                )
+            (
+                self.intermediate_ottc_stack_idx,
+                self.intermediate_ottc_layer_idx,
+                global_layer,
+            ) = self._resolve_intermediate_ottc_position(
+                encoder, intermediate_ottc_position
+            )
+            probe_dim = encoder.encoder_dim[self.intermediate_ottc_stack_idx]
+            self.intermediate_ottc_output = nn.Sequential(
+                nn.Dropout(p=0.1),
+                nn.Linear(probe_dim, vocab_size),
+            )
+            self.intermediate_ottc_weight_output = nn.Linear(probe_dim, 1)
+            logging.info(
+                "Intermediate OTTC position=%s global_layer=%s stack=%s "
+                "layer=%s dim=%s downsampling=%s",
+                intermediate_ottc_position,
+                global_layer,
+                self.intermediate_ottc_stack_idx,
+                self.intermediate_ottc_layer_idx,
+                probe_dim,
+                encoder.downsampling_factor[self.intermediate_ottc_stack_idx],
+            )
         self.use_ctc_hybrid_head = use_ctc_hybrid_head
         if use_ctc_hybrid_head:
             logging.info("Initializing CTC hybrid head")
@@ -158,6 +214,37 @@ class AsrModel(nn.Module):
             self.attention_decoder = attention_decoder
         else:
             assert attention_decoder is None
+
+    @staticmethod
+    def _resolve_intermediate_ottc_position(
+        encoder: EncoderInterface, position: str
+    ) -> Tuple[int, int, int]:
+        """Map a depth fraction to a zero-based stack/layer location."""
+        fractions = {
+            "quarter": 0.25,
+            "middle": 0.5,
+            "three-quarter": 0.75,
+        }
+        if position not in fractions:
+            raise ValueError(
+                f"Unsupported intermediate OTTC position: {position}; "
+                f"expected one of none,{','.join(fractions)}"
+            )
+        if not hasattr(encoder, "num_encoder_layers"):
+            raise TypeError("Encoder does not expose num_encoder_layers")
+
+        layer_counts = tuple(int(v) for v in encoder.num_encoder_layers)
+        total_layers = sum(layer_counts)
+        global_layer = int(round(total_layers * fractions[position]))
+        global_layer = min(max(global_layer, 1), total_layers)
+        layers_before = 0
+        for stack_idx, count in enumerate(layer_counts):
+            if global_layer <= layers_before + count:
+                return stack_idx, global_layer - layers_before - 1, global_layer
+            layers_before += count
+        raise RuntimeError(
+            f"Could not resolve position={position} in layers={layer_counts}"
+        )
 
     def forward_encoder(
         self, x: torch.Tensor, x_lens: torch.Tensor
@@ -190,6 +277,51 @@ class AsrModel(nn.Module):
 
         return encoder_out, encoder_out_lens
 
+    def forward_encoder_with_intermediate(
+        self, x: torch.Tensor, x_lens: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute final encoder output and the configured internal probe state."""
+        if self.intermediate_ottc_position == "none":
+            raise RuntimeError("Intermediate OTTC is disabled")
+        if not hasattr(self.encoder, "forward_with_intermediate"):
+            raise TypeError("Encoder does not support intermediate outputs")
+
+        x, x_lens = self.encoder_embed(x, x_lens)
+        src_key_padding_mask = make_pad_mask(x_lens)
+        x = x.permute(1, 0, 2)
+        (
+            encoder_out,
+            encoder_out_lens,
+            intermediate,
+            intermediate_lens,
+        ) = self.encoder.forward_with_intermediate(
+            x,
+            x_lens,
+            stack_idx=self.intermediate_ottc_stack_idx,
+            layer_idx=self.intermediate_ottc_layer_idx,
+            src_key_padding_mask=src_key_padding_mask,
+        )
+        encoder_out = encoder_out.permute(1, 0, 2)
+        intermediate = intermediate.permute(1, 0, 2)
+        assert torch.all(encoder_out_lens > 0)
+        assert torch.all(intermediate_lens > 0)
+        return (
+            encoder_out,
+            encoder_out_lens,
+            intermediate,
+            intermediate_lens,
+        )
+
+    def intermediate_ottc_log_probs(
+        self, intermediate: torch.Tensor
+    ) -> torch.Tensor:
+        """Return log probabilities used for greedy probe evaluation."""
+        if self.intermediate_ottc_position == "none":
+            raise RuntimeError("Intermediate OTTC is disabled")
+        return nn.functional.log_softmax(
+            self.intermediate_ottc_output(intermediate), dim=-1
+        )
+
     def forward_ctc(
         self,
         encoder_out: torch.Tensor,
@@ -209,7 +341,7 @@ class AsrModel(nn.Module):
         """
         ctc_logits = self.ctc_output[:2](encoder_out)
         ctc_log_probs = nn.functional.log_softmax(ctc_logits, dim=-1)
-        if self.ctc_loss_type == "ottc":
+        if self.ctc_loss_type in ("ottc", "subphonetic_ottc"):
             return self._forward_ottc(
                 encoder_out,
                 ctc_logits,
@@ -243,8 +375,49 @@ class AsrModel(nn.Module):
     def _forward_ottc(
         self, encoder_out, logits, input_lengths, targets, target_lengths
     ):
+        if self.ctc_loss_type == "subphonetic_ottc":
+            phone_targets = targets
+            phone_target_lengths = target_lengths
+            targets, target_lengths = expand_subphonetic_targets(
+                targets, target_lengths, num_states=3
+            )
+        ottc_loss = self._forward_ottc_with_weight_head(
+            encoder_out,
+            logits,
+            input_lengths,
+            targets,
+            target_lengths,
+            self.ctc_weight_output,
+        )
+        if self.ctc_loss_type != "subphonetic_ottc":
+            return ottc_loss
+        if self.topology_forward_scale <= 0.0:
+            self.last_subphonetic_ottc_loss = ottc_loss.detach()
+            self.last_topology_forward_loss = ottc_loss.detach().new_zeros(())
+            return ottc_loss
+        topology_loss = topology_forward_sum_loss(
+            log_probs=nn.functional.log_softmax(logits, dim=-1),
+            input_lengths=input_lengths,
+            targets=phone_targets,
+            target_lengths=phone_target_lengths,
+            topology=self.subphonetic_topology,
+            blank_id=0,
+        )
+        self.last_subphonetic_ottc_loss = ottc_loss.detach()
+        self.last_topology_forward_loss = topology_loss.detach()
+        return ottc_loss + self.topology_forward_scale * topology_loss
+
+    @staticmethod
+    def _forward_ottc_with_weight_head(
+        encoder_out,
+        logits,
+        input_lengths,
+        targets,
+        target_lengths,
+        weight_head,
+    ):
         padded_targets = pad_flat_targets(targets, target_lengths)
-        weight_logits = self.ctc_weight_output(encoder_out).squeeze(-1)
+        weight_logits = weight_head(encoder_out).squeeze(-1)
         frame_weights, target_weights, frame_mask, one_hot_targets = make_ottc_inputs(
             logits,
             input_lengths,
@@ -263,6 +436,47 @@ class AsrModel(nn.Module):
             target_weights,
             frame_mask,
             target_mask,
+        )
+
+    def forward_diacritic_ottc(
+        self,
+        encoder_out: torch.Tensor,
+        input_lengths: torch.Tensor,
+        target_lengths: torch.Tensor,
+        diacritic_targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """Predict phone-attached diacritics with OTTC's monotonic plan."""
+        if self.diacritic_head_num_labels <= 0:
+            return torch.empty(0, device=encoder_out.device)
+        if diacritic_targets.ndim != 3:
+            raise ValueError(
+                f"Expected (N,L,K) diacritic targets, got {diacritic_targets.shape}"
+            )
+
+        device = encoder_out.device
+        frame_steps = torch.arange(
+            encoder_out.size(1), device=device
+        ).unsqueeze(0)
+        frame_mask = frame_steps < input_lengths.to(device).unsqueeze(1)
+        weight_logits = self.ctc_weight_output(encoder_out).squeeze(-1)
+        frame_weights = nn.functional.softmax(
+            weight_logits.masked_fill(~frame_mask, -torch.inf), dim=1
+        )
+
+        target_steps = torch.arange(
+            diacritic_targets.size(1), device=device
+        ).unsqueeze(0)
+        target_mask = target_steps < target_lengths.to(device).unsqueeze(1)
+        target_weights = target_mask / target_mask.sum(
+            dim=1, keepdim=True
+        ).clamp_min(1)
+        return batched_ordered_multilabel_loss(
+            logits=self.diacritic_output(encoder_out),
+            targets=diacritic_targets.to(device),
+            frame_weights=frame_weights,
+            target_weights=target_weights,
+            frame_mask=frame_mask,
+            target_mask=target_mask,
         )
 
     def forward_cr_ctc(
@@ -456,7 +670,16 @@ class AsrModel(nn.Module):
         supervision_segments: Optional[torch.Tensor] = None,
         time_warp_factor: Optional[int] = 80,
         cr_loss_masked_scale: float = 1.0,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        diacritic_targets: Optional[torch.Tensor] = None,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         """
         Args:
           x:
@@ -496,8 +719,10 @@ class AsrModel(nn.Module):
 
         Returns:
           Return the transducer losses, CTC loss, AED loss,
-          and consistency-regularization loss in form of
-          (simple_loss, pruned_loss, ctc_loss, attention_decoder_loss, cr_loss)
+          consistency-regularization loss, intermediate OTTC loss, and
+          diacritic OTTC loss in form
+          ``(simple_loss, pruned_loss, ctc_loss, attention_decoder_loss,
+          cr_loss, intermediate_ottc_loss, diacritic_loss)``.
 
         Note:
            Regarding am_scale & lm_scale, it will make the loss-function one of
@@ -535,7 +760,17 @@ class AsrModel(nn.Module):
             y = k2.ragged.cat([y, y], axis=0)
 
         # Compute encoder outputs
-        encoder_out, encoder_out_lens = self.forward_encoder(x, x_lens)
+        if self.intermediate_ottc_position == "none":
+            encoder_out, encoder_out_lens = self.forward_encoder(x, x_lens)
+            intermediate = None
+            intermediate_lens = None
+        else:
+            (
+                encoder_out,
+                encoder_out_lens,
+                intermediate,
+                intermediate_lens,
+            ) = self.forward_encoder_with_intermediate(x, x_lens)
 
         row_splits = y.shape.row_splits(1)
         y_lens = row_splits[1:] - row_splits[:-1]
@@ -584,6 +819,42 @@ class AsrModel(nn.Module):
             ctc_loss = torch.empty(0)
             cr_loss = torch.empty(0)
 
+        if self.diacritic_head_num_labels > 0:
+            if use_cr_ctc:
+                raise ValueError(
+                    "Diacritic multilabel OTTC does not support CR duplication"
+                )
+            if diacritic_targets is None:
+                raise ValueError("Missing diacritic targets for enabled head")
+            diacritic_loss = self.forward_diacritic_ottc(
+                encoder_out=encoder_out,
+                input_lengths=encoder_out_lens,
+                target_lengths=y_lens,
+                diacritic_targets=diacritic_targets,
+            )
+        else:
+            diacritic_loss = torch.empty(0)
+
+        if self.intermediate_ottc_position != "none":
+            assert intermediate is not None
+            assert intermediate_lens is not None
+            intermediate_logits = self.intermediate_ottc_output(intermediate)
+            intermediate_ottc_loss = self._forward_ottc_with_weight_head(
+                intermediate,
+                intermediate_logits,
+                intermediate_lens,
+                targets,
+                y_lens,
+                self.intermediate_ottc_weight_output,
+            )
+            # CR-CTC duplicates every utterance to create two independently
+            # augmented views. Average the auxiliary OTTC sum over those views,
+            # matching the final CTC and CR losses above.
+            if use_cr_ctc:
+                intermediate_ottc_loss = intermediate_ottc_loss * 0.5
+        else:
+            intermediate_ottc_loss = torch.empty(0)
+
         if self.use_attention_decoder:
             attention_decoder_loss = self.attention_decoder.calc_att_loss(
                 encoder_out=encoder_out,
@@ -596,7 +867,15 @@ class AsrModel(nn.Module):
         else:
             attention_decoder_loss = torch.empty(0)
 
-        return simple_loss, pruned_loss, ctc_loss, attention_decoder_loss, cr_loss
+        return (
+            simple_loss,
+            pruned_loss,
+            ctc_loss,
+            attention_decoder_loss,
+            cr_loss,
+            intermediate_ottc_loss,
+            diacritic_loss,
+        )
 
     def finalize_label_priors(self) -> bool:
         if hasattr(self, "ctc_label_prior_loss"):

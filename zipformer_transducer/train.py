@@ -56,6 +56,7 @@ It supports training with:
 import argparse
 import copy
 import logging
+import os
 import warnings
 from pathlib import Path
 from shutil import copyfile
@@ -1204,7 +1205,14 @@ def run(rank, world_size, args):
     logging.info("Training started")
     
     if params.wandb and rank == 0:
-        wandb.init(project=params.wandb_project,name=params.wandb_run,entity='lingjzhu')
+        wandb_run_id = os.environ.get("WANDB_RUN_ID")
+        wandb.init(
+            project=params.wandb_project,
+            name=params.wandb_run,
+            entity="lingjzhu",
+            id=wandb_run_id,
+            resume="allow" if wandb_run_id else None,
+        )
 
     device = torch.device("cpu")
     if torch.cuda.is_available():
@@ -1330,7 +1338,17 @@ def run(rank, world_size, args):
     for epoch in range(params.start_epoch, params.num_epochs + 1):
         scheduler.step_epoch(epoch - 1)
         fix_random_seed(params.seed + epoch - 1)
-        #train_dl.sampler.set_epoch(epoch - 1)
+        # The training loader wraps Lhotse's sampler in an
+        # IterableDatasetWrapper.  Set the epoch on the wrapper so both the
+        # DynamicBucketingSampler and SHAR's stateful shard shuffler receive
+        # the new epoch.  Keep an explicitly restored mid-epoch sampler
+        # untouched on its first resumed epoch; its checkpoint already
+        # contains the exact RNG/position state required to continue.
+        is_first_mid_epoch_resume = (
+            params.start_batch > 0 and epoch == params.start_epoch
+        )
+        if not is_first_mid_epoch_resume:
+            train_dl.dataset.set_epoch(epoch - 1)
 
         if params.wandb and rank==0:
             wandb.log({"train/epoch":epoch}, params.batch_idx_train)

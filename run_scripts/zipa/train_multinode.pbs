@@ -11,6 +11,37 @@ set -euo pipefail
 ZIPA_ROOT="${ZIPA_ROOT:-/work/gm64/m64000/zipa}"
 cd "${ZIPA_ROOT}"
 
+case "${RUN_ID:-}" in
+  en_spottc_s3t2_topofs_seed42_8gpu_d1600|\
+  en_spottc_s3t2ss_topofs_seed43_8gpu_d1600)
+    echo "superseded_run_id=${RUN_ID}; exiting without training"
+    exit 0
+    ;;
+esac
+
+if [[ "${LANGUAGE_SCOPE:-}" == "en" ]]; then
+  DATA_ROOT="${ZIPA_ROOT}/data/ipapack_plus_all"
+  LIBRI="${DATA_ROOT}/ipapack_plus_2/librispeech_shar"
+  CV_TRAIN_DIRS="$(find "${DATA_ROOT}" -path '*/.cache' -prune -o -type f -path '*/cv_shar/en_train_*/cuts.*.jsonl.gz' -printf '%h\n' | sort -u | paste -sd, -)"
+  export TRAIN_SHAR_DIRS="${CV_TRAIN_DIRS},${LIBRI}/train-clean-100,${LIBRI}/train-clean-360,${LIBRI}/train-other-500"
+  export VALID_SHAR_DIRS="${LIBRI}/dev-clean,${LIBRI}/dev-other"
+fi
+
+if [[ "${VALID_SCOPE:-}" == "fleurs_balanced" ]]; then
+  FLEURS_ROOT="${ZIPA_ROOT}/data/ipapack_plus_all/ipapack_plus_2/fleurs_shar"
+  export VALID_SHAR_DIRS="$(
+    find "${FLEURS_ROOT}" \
+      -mindepth 1 -maxdepth 1 -type d -name '*-dev' \
+      | sort \
+      | paste -sd, -
+  )"
+  if [[ -z "${VALID_SHAR_DIRS}" ]]; then
+    echo "ERROR: no FLEURS dev SHAR directories found under ${FLEURS_ROOT}" >&2
+    exit 2
+  fi
+  echo "validation_scope=fleurs_balanced languages=$(tr ',' '\n' <<< "${VALID_SHAR_DIRS}" | wc -l)"
+fi
+
 if [[ -z "${PBS_NODEFILE:-}" || ! -f "${PBS_NODEFILE}" ]]; then
   echo "ERROR: submit this script with qsub; PBS_NODEFILE is missing" >&2
   exit 2
@@ -38,6 +69,10 @@ fi
 export MAX_TRAIN_BATCHES="${MAX_TRAIN_BATCHES:-}"
 export MAX_SHARDS="${MAX_SHARDS:-}"
 export MAX_DURATION="${MAX_DURATION:-120}"
+export MAX_PADDED_DURATION="${MAX_PADDED_DURATION:-}"
+export PADDED_QUADRATIC_DURATION="${PADDED_QUADRATIC_DURATION:-}"
+export MIN_DURATION="${MIN_DURATION:-0.12}"
+export QUADRATIC_DURATION="${QUADRATIC_DURATION:-}"
 export NUM_WORKERS="${NUM_WORKERS:-4}"
 export USE_FP16="${USE_FP16:-true}"
 export WANDB="${WANDB:-false}"
@@ -56,8 +91,8 @@ echo "effective_max_duration=$((MAX_DURATION * NNODES * NPROC_PER_NODE)) aggrega
 cat "${ACTIVE_NODEFILE}"
 
 unset OMPI_MCA_mca_base_env_list
-OMPI_ENV_LIST="ZIPA_ROOT;NNODES;MASTER_ADDR;MASTER_PORT;NPROC_PER_NODE;LOSS_TYPE;MODEL_SIZE;DATA_SCOPE;EPOCHS;MAX_TRAIN_BATCHES;MAX_SHARDS;MAX_DURATION;NUM_WORKERS;USE_FP16;WANDB;RUN_ID;NCCL_DEBUG;NCCL_IB_DISABLE;NCCL_NET;NCCL_NET_PLUGIN"
-for name in TRAIN_SHAR_DIRS VALID_SHAR_DIRS UNSUP_SHAR_DIRS EXP_DIR START_EPOCH BASE_LR LABEL_PRIOR_SCALE LABEL_PRIOR_MOMENTUM CR_LOSS_SCALE; do
+OMPI_ENV_LIST="ZIPA_ROOT;NNODES;MASTER_ADDR;MASTER_PORT;NPROC_PER_NODE;LOSS_TYPE;MODEL_SIZE;DATA_SCOPE;EPOCHS;MAX_TRAIN_BATCHES;MAX_SHARDS;MAX_DURATION;MAX_PADDED_DURATION;PADDED_QUADRATIC_DURATION;MIN_DURATION;QUADRATIC_DURATION;NUM_WORKERS;USE_FP16;WANDB;RUN_ID;NCCL_DEBUG;NCCL_IB_DISABLE;NCCL_NET;NCCL_NET_PLUGIN"
+for name in TRAIN_SHAR_DIRS VALID_SHAR_DIRS UNSUP_SHAR_DIRS EXP_DIR VALID_SCOPE VALID_MAX_DURATION VALID_NUM_WORKERS PREFETCH_FACTOR PIN_MEMORY NUM_BUCKETS ENABLE_SPEC_AUG SPEC_AUG_NUM_FRAME_MASKS SPEC_AUG_MAX_MASK_FRACTION START_EPOCH START_BATCH RESUME_SAMPLER RESUME_EPOCH_BATCHES RESUME_SAMPLER_MAX_DURATION BASE_LR LOG_INTERVAL LR_BATCHES LR_EPOCHS REF_DURATION CTC_LOSS_SCALE INTERMEDIATE_OTTC_POSITION INTERMEDIATE_OTTC_LOSS_SCALE NORMALIZE_CTC_OTTC_LOSSES VALID_SAVE_PREDICTIONS SUBPHONETIC_TOPOLOGY SUBPHONETIC_DECODE TOPOLOGY_FORWARD_SCALE SEED LABEL_PRIOR_SCALE LABEL_PRIOR_MOMENTUM CR_LOSS_SCALE INIT_CHECKPOINT INIT_MODULES INIT_STRICT TARGET_MODE TARGET_VOCAB DIACRITIC_LOSS_SCALE VALID_INTERVAL VALID_EVERY_EPOCHS VALID_DECODE VALID_ONLY SAVE_EVERY_N KEEP_LAST_K AVERAGE_PERIOD PANPHON_SITE_PACKAGES PYTORCH_CUDA_ALLOC_CONF CUDA_LAUNCH_BLOCKING MONITOR_INTERVAL WANDB_PROJECT WANDB_RUN WANDB_RUN_ID WANDB_MODE WANDB_DIR; do
   if [[ -n "${!name:-}" ]]; then
     export "${name}"
     OMPI_ENV_LIST="${OMPI_ENV_LIST};${name}"
@@ -69,6 +104,6 @@ mpirun -np "${NNODES}" \
   --hostfile "${ACTIVE_NODEFILE}" \
   --map-by ppr:1:node \
   --bind-to none \
-  "${ZIPA_ROOT}/run_scripts/zipa/torchrun_node.sh"
+  "${ZIPA_ROOT}/run_scripts/zipa/gpu_monitored_torchrun_node.sh"
 
 echo "done=$(date -Is)"

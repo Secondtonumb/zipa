@@ -58,6 +58,8 @@ import copy
 import json
 import logging
 import os
+import sys
+import time
 import warnings
 from collections import Counter
 from pathlib import Path
@@ -113,6 +115,11 @@ from icefall.checkpoint import (
 )
 from icefall.dist import cleanup_dist, setup_dist
 from icefall.decode import ctc_greedy_search
+from ifmdd_losses import (
+    s3t2_greedy_complete,
+    s3t2_star_star_greedy_complete,
+)
+from ipa_target_tokenizer import IpaTargetTokenizer
 from icefall.env import get_env_info
 from icefall.err import raise_grad_scale_is_too_small_error
 from icefall.hooks import register_inf_check_hooks
@@ -449,8 +456,18 @@ def get_parser():
     parser.add_argument(
         "--valid-decode",
         type=str2bool,
+        default=True,
+        help="Greedy-decode validation batches and report phone error rate.",
+    )
+    parser.add_argument(
+        "--valid-only",
+        type=str2bool,
         default=False,
-        help="Greedy-decode validation batches and report token error rate.",
+        help=(
+            "Load the requested checkpoint, run validation once, write the "
+            "usual validation artifacts, and exit without creating a train "
+            "DataLoader or updating model parameters."
+        ),
     )
     parser.add_argument(
         "--log-zipformer-internals",
@@ -476,6 +493,16 @@ def get_parser():
         help="""If positive, --start-epoch is ignored and
         it loads the checkpoint from exp-dir/checkpoint-{start_batch}.pt
         """,
+    )
+    parser.add_argument(
+        "--resume-sampler",
+        type=str2bool,
+        default=True,
+        help=(
+            "Restore the checkpoint's sampler position when resuming from a "
+            "batch checkpoint. Disable this when changing dynamic-batching "
+            "parameters such as max-duration or num-buckets."
+        ),
     )
 
     parser.add_argument(
@@ -520,11 +547,41 @@ def get_parser():
         default="ipa_simplified/unigram_127.model",
         help="Path to the BPE model",
     )
+    parser.add_argument(
+        "--target-mode",
+        choices=[
+            "unicode",
+            "unicode_reduced",
+            "unicode_no_modifiers",
+            "panphon",
+            "panphon_reduced",
+            "panphon_base_diacritic_multilabel",
+        ],
+        default="unicode",
+        help="Encoder target tokenization for the English diacritic ablation.",
+    )
+    parser.add_argument(
+        "--target-vocab",
+        type=str,
+        default="",
+        help="JSON vocabulary built by scripts/build_english_ipa_target_vocabs.py.",
+    )
+    parser.add_argument(
+        "--diacritic-loss-scale",
+        type=float,
+        default=0.25,
+        help="Auxiliary ordered multilabel BCE weight.",
+    )
 
     parser.add_argument(
         "--base-lr", type=float, default=0.045, help="The base learning rate."
     )
-
+    parser.add_argument(
+        "--log-interval",
+        type=int,
+        default=50,
+        help="Log training metrics and data/compute timing every N batches.",
+    )
     parser.add_argument(
         "--lr-batches",
         type=float,
@@ -605,9 +662,77 @@ def get_parser():
     parser.add_argument(
         "--ctc-loss-type",
         type=str,
-        choices=["auto", "ctc", "ctc_label_prior", "ottc", "crctc", "crottc"],
+        choices=[
+            "auto",
+            "ctc",
+            "ctc_label_prior",
+            "ottc",
+            "crctc",
+            "crottc",
+            "subphonetic_ottc",
+        ],
         default="auto",
         help="CTC-family objective. 'auto' preserves --use-cr-ctc behavior.",
+    )
+    parser.add_argument(
+        "--subphonetic-topology",
+        type=str,
+        choices=["s3_t2", "s3_t2_star_star"],
+        default="s3_t2_star_star",
+        help="Topology used by subphonetic_ottc checkpoints.",
+    )
+    parser.add_argument(
+        "--subphonetic-decode",
+        type=str,
+        choices=["s3t2_greedy_complete", "s3t2_star_star_greedy_complete"],
+        default="s3t2_star_star_greedy_complete",
+        help="Phone collapse used for subphonetic validation/decode.",
+    )
+    parser.add_argument(
+        "--topology-forward-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Weight of the exact S3T2 topology forward-sum term added to "
+            "subphonetic OTTC."
+        ),
+    )
+    parser.add_argument(
+        "--intermediate-ottc-position",
+        type=str,
+        choices=["none", "quarter", "middle", "three-quarter"],
+        default="none",
+        help=(
+            "Attach an auxiliary OTTC head after 1/4, 1/2, or 3/4 of all "
+            "internal Zipformer layers. The hidden state is captured before "
+            "the selected stack's upsampling/residual combiner."
+        ),
+    )
+    parser.add_argument(
+        "--intermediate-ottc-loss-scale",
+        type=float,
+        default=0.5,
+        help="Scale for the intermediate OTTC auxiliary loss.",
+    )
+    parser.add_argument(
+        "--normalize-ctc-ottc-losses",
+        type=str2bool,
+        default=False,
+        help=(
+            "Normalize summed CTC by encoder frames and summed intermediate "
+            "OTTC by utterances before applying their loss scales. This makes "
+            "a 0.5/0.5 multitask setting numerically meaningful. Disabled by "
+            "default to preserve existing recipes."
+        ),
+    )
+    parser.add_argument(
+        "--valid-save-predictions",
+        type=str2bool,
+        default=False,
+        help=(
+            "Save per-example final-CTC and intermediate-OTTC ref/hyp JSONL "
+            "and TSV files for every decoded validation epoch."
+        ),
     )
     parser.add_argument(
         "--label-prior-scale",
@@ -774,9 +899,11 @@ def get_params() -> AttributeDict:
             "best_train_loss": float("inf"),
             "best_valid_loss": float("inf"),
             "best_valid_ter": float("inf"),
+            "best_valid_probe_per": float("inf"),
             "best_train_epoch": -1,
             "best_valid_epoch": -1,
             "best_valid_ter_epoch": -1,
+            "best_valid_probe_per_epoch": -1,
             "batch_idx_train": 0,
             "log_interval": 50,
             "reset_interval": 200,
@@ -930,6 +1057,16 @@ def get_model(params: AttributeDict) -> nn.Module:
         ctc_loss_type=getattr(params, "ctc_loss_type", "ctc"),
         label_prior_scale=getattr(params, "label_prior_scale", 0.3),
         label_prior_momentum=getattr(params, "label_prior_momentum", 0.9),
+        intermediate_ottc_position=getattr(
+            params, "intermediate_ottc_position", "none"
+        ),
+        subphonetic_topology=getattr(
+            params, "subphonetic_topology", "s3_t2_star_star"
+        ),
+        topology_forward_scale=getattr(params, "topology_forward_scale", 1.0),
+        diacritic_head_num_labels=getattr(
+            params, "diacritic_head_num_labels", 0
+        ),
     )
     return model
 
@@ -987,10 +1124,12 @@ def load_checkpoint_if_available(
         "best_train_epoch",
         "best_valid_epoch",
         "best_valid_ter_epoch",
+        "best_valid_probe_per_epoch",
         "batch_idx_train",
         "best_train_loss",
         "best_valid_loss",
         "best_valid_ter",
+        "best_valid_probe_per",
     ]
     for k in keys:
         params[k] = saved_params.get(k, params[k])
@@ -1004,6 +1143,19 @@ def load_checkpoint_if_available(
                 best = min(history, key=lambda row: row["token_error_rate"])
                 params.best_valid_ter = best["token_error_rate"]
                 params.best_valid_ter_epoch = best["epoch"]
+    if "best_valid_probe_per" not in saved_params:
+        metrics_path = Path(params.exp_dir) / "valid_metrics.jsonl"
+        if metrics_path.is_file():
+            history = [
+                json.loads(line) for line in metrics_path.read_text().splitlines()
+            ]
+            history = [row for row in history if "probe_phone_error_rate" in row]
+            if history:
+                best = min(
+                    history, key=lambda row: row["probe_phone_error_rate"]
+                )
+                params.best_valid_probe_per = best["probe_phone_error_rate"]
+                params.best_valid_probe_per_epoch = best["epoch"]
 
     if params.start_batch > 0:
         if "cur_epoch" in saved_params:
@@ -1033,10 +1185,34 @@ def load_init_checkpoint(
     if source and next(iter(source)).startswith("module."):
         source = {key.removeprefix("module."): value for key, value in source.items()}
 
+    # A subphonetic S3 head has three rows for every non-blank phone/token.
+    # When initializing it from a phone-level checkpoint, replicate each
+    # source row into S0/S1/S2 while keeping blank at ID 0.
+    target = model.state_dict()
+    for key in ("ctc_output.1.weight", "ctc_output.1.bias"):
+        if key not in source or key not in target:
+            continue
+        source_tensor = source[key]
+        target_tensor = target[key]
+        if (
+            source_tensor.shape[0] > 1
+            and target_tensor.shape[0] == 1 + 3 * (source_tensor.shape[0] - 1)
+            and source_tensor.shape[1:] == target_tensor.shape[1:]
+        ):
+            expanded = target_tensor.new_empty(target_tensor.shape)
+            expanded[0] = source_tensor[0]
+            expanded[1:] = source_tensor[1:].repeat_interleave(3, dim=0)
+            source[key] = expanded
+            logging.info(
+                "Expanded %s from %s phone rows to %s S0/S1/S2 rows",
+                key,
+                source_tensor.shape[0],
+                target_tensor.shape[0],
+            )
+
     prefixes = tuple(
         prefix.strip() for prefix in module_prefixes.split(",") if prefix.strip()
     )
-    target = model.state_dict()
     selected = {
         key: value
         for key, value in source.items()
@@ -1128,6 +1304,9 @@ def save_checkpoint(
     if params.best_valid_ter_epoch == params.cur_epoch:
         best_ter_filename = params.exp_dir / "best-valid-ter.pt"
         copyfile(src=filename, dst=best_ter_filename)
+    if params.best_valid_probe_per_epoch == params.cur_epoch:
+        best_probe_filename = params.exp_dir / "best-valid-probe-per.pt"
+        copyfile(src=filename, dst=best_probe_filename)
 
 
 diacritic_pattern = re.compile(r'[ʰʲʷʼː˞ˠˤ̥̃̚	̴̩̪	̺]')
@@ -1178,8 +1357,20 @@ def compute_loss(
     texts = batch["supervisions"]["text"]
     if params.remove_diacritics:
         texts = [remove_diacritics(t) for t in texts]
-    y = sp.encode(texts, out_type=int)
-    y = k2.RaggedTensor(y)
+    if params.target_mode == "panphon_base_diacritic_multilabel":
+        encoded, diacritic_rows = sp.encode_with_diacritics(texts)
+        y = k2.RaggedTensor(encoded)
+        diacritic_targets = nn.utils.rnn.pad_sequence(
+            [
+                torch.tensor(row, dtype=torch.float32)
+                for row in diacritic_rows
+            ],
+            batch_first=True,
+            padding_value=0.0,
+        )
+    else:
+        y = k2.RaggedTensor(sp.encode(texts, out_type=int))
+        diacritic_targets = None
 
     use_ctc = params.use_ctc
     use_cr_ctc = params.use_cr_ctc
@@ -1199,7 +1390,15 @@ def compute_loss(
 
         
     with torch.set_grad_enabled(is_training):
-        simple_loss, pruned_loss, ctc_loss, attention_decoder_loss, cr_loss = model(
+        (
+            simple_loss,
+            pruned_loss,
+            ctc_loss,
+            attention_decoder_loss,
+            cr_loss,
+            intermediate_ottc_loss,
+            diacritic_loss,
+        ) = model(
             x=feature,
             x_lens=feature_lens,
             y=y,
@@ -1211,9 +1410,35 @@ def compute_loss(
             spec_augment=spec_augment,
             supervision_segments=supervision_segments,
             time_warp_factor=params.spec_aug_time_warp_factor,
+            diacritic_targets=diacritic_targets,
         )
 
         loss = 0.0
+        objective_frames = (
+            feature_lens // params.subsampling_factor
+        ).sum().clamp_min(1)
+        objective_utterances = max(feature.size(0), 1)
+        normalize_ctc_ottc = getattr(
+            params, "normalize_ctc_ottc_losses", False
+        )
+        ctc_objective = (
+            ctc_loss / objective_frames if normalize_ctc_ottc else ctc_loss
+        )
+        intermediate_ottc_objective = (
+            intermediate_ottc_loss / objective_utterances
+            if normalize_ctc_ottc
+            else intermediate_ottc_loss
+        )
+        diacritic_objective = (
+            diacritic_loss / objective_utterances
+            if normalize_ctc_ottc and diacritic_targets is not None
+            else diacritic_loss
+        )
+        cr_objective = (
+            cr_loss / objective_frames
+            if use_cr_ctc and normalize_ctc_ottc
+            else cr_loss
+        )
 
         if params.use_transducer:
             s = params.simple_loss_scale
@@ -1232,9 +1457,16 @@ def compute_loss(
             loss += simple_loss_scale * simple_loss + pruned_loss_scale * pruned_loss
 
         if use_ctc:
-            loss += params.ctc_loss_scale * ctc_loss
+            loss += params.ctc_loss_scale * ctc_objective
             if use_cr_ctc:
-                loss += params.cr_loss_scale * cr_loss
+                loss += params.cr_loss_scale * cr_objective
+        if params.intermediate_ottc_position != "none":
+            loss += (
+                params.intermediate_ottc_loss_scale
+                * intermediate_ottc_objective
+            )
+        if diacritic_targets is not None:
+            loss += params.diacritic_loss_scale * diacritic_objective
 
         if params.use_attention_decoder:
             loss += params.attention_decoder_loss_scale * attention_decoder_loss
@@ -1249,8 +1481,12 @@ def compute_loss(
         warnings.simplefilter("ignore")
         info["frames"] = (feature_lens // params.subsampling_factor).sum().item()
 
-    # Note: We use reduction=sum while computing the loss.
-    info["loss"] = loss.detach().cpu().item()
+    # MetricsTracker reports values divided by "frames". In normalized mode,
+    # store objective-valued metrics times frames so that its display remains
+    # the scalar objective that was actually optimized.
+    metric_scale = info["frames"] if normalize_ctc_ottc else 1.0
+    info["loss"] = loss.detach().cpu().item() * metric_scale
+    info["utterances"] = feature.size(0)
     if params.use_transducer:
         info["simple_loss"] = simple_loss.detach().cpu().item()
         info["pruned_loss"] = pruned_loss.detach().cpu().item()
@@ -1262,9 +1498,63 @@ def compute_loss(
                 info["unsup_cr_loss"] = cr_loss.detach().cpu().item()
     else:
         if use_ctc:
-            info["ctc_loss"] = ctc_loss.detach().cpu().item()
+            ctc_loss_value = ctc_loss.detach().cpu().item()
+            ctc_objective_value = ctc_objective.detach().cpu().item()
+            info["ctc_loss"] = ctc_loss_value
+            info["ctc_objective"] = ctc_objective_value * metric_scale
+            info["weighted_ctc_loss"] = (
+                params.ctc_loss_scale * ctc_objective_value * metric_scale
+            )
+            if params.ctc_loss_type == "subphonetic_ottc":
+                raw_model = model.module if isinstance(model, DDP) else model
+                if hasattr(raw_model, "last_subphonetic_ottc_loss"):
+                    info["sp_ottc_loss"] = (
+                        raw_model.last_subphonetic_ottc_loss.cpu().item()
+                    )
+                if hasattr(raw_model, "last_topology_forward_loss"):
+                    topology_value = (
+                        raw_model.last_topology_forward_loss.cpu().item()
+                    )
+                    info["topology_forward_loss"] = topology_value
+                    info["weighted_topology_forward_loss"] = (
+                        params.topology_forward_scale * topology_value
+                    )
             if use_cr_ctc:
-                info["cr_loss"] = cr_loss.detach().cpu().item()
+                cr_loss_value = cr_loss.detach().cpu().item()
+                cr_objective_value = cr_objective.detach().cpu().item()
+                info["cr_loss"] = cr_loss_value
+                info["cr_objective"] = cr_objective_value * metric_scale
+                info["weighted_cr_loss"] = (
+                    params.cr_loss_scale * cr_objective_value * metric_scale
+                )
+        if params.intermediate_ottc_position != "none":
+            probe_loss_value = intermediate_ottc_loss.detach().cpu().item()
+            probe_objective_value = (
+                intermediate_ottc_objective.detach().cpu().item()
+            )
+            info["probe_ottc_loss"] = probe_loss_value
+            info["probe_ottc_objective"] = (
+                probe_objective_value * metric_scale
+            )
+            info["weighted_probe_ottc_loss"] = (
+                params.intermediate_ottc_loss_scale
+                * probe_objective_value
+                * metric_scale
+            )
+        if diacritic_targets is not None:
+            diacritic_loss_value = diacritic_loss.detach().cpu().item()
+            diacritic_objective_value = (
+                diacritic_objective.detach().cpu().item()
+            )
+            info["diacritic_loss"] = diacritic_loss_value
+            info["diacritic_objective"] = (
+                diacritic_objective_value * metric_scale
+            )
+            info["weighted_diacritic_loss"] = (
+                params.diacritic_loss_scale
+                * diacritic_objective_value
+                * metric_scale
+            )
                 
     if params.use_attention_decoder:
         info["attn_decoder_loss"] = attention_decoder_loss.detach().cpu().item()
@@ -1327,6 +1617,49 @@ def compute_validation_loss(
     hyp_tokens = 0
     blank_frames = 0
     decoded_frames = 0
+    pfer_cost = 0.0
+    pfer_ref_segments = 0
+    pfer_utterances = 0
+    pfer_skipped = 0
+    probe_enabled = params.intermediate_ottc_position != "none"
+    probe_token_errors = 0
+    probe_ref_tokens = 0
+    probe_exact_utterances = 0
+    probe_utterances = 0
+    probe_substitutions = 0
+    probe_deletions = 0
+    probe_insertions = 0
+    probe_hyp_tokens = 0
+    probe_blank_frames = 0
+    probe_decoded_frames = 0
+
+    prediction_stream = None
+    prediction_rank_path = None
+    if params.valid_decode and params.valid_save_predictions:
+        prediction_dir = Path(params.exp_dir) / "valid_predictions"
+        prediction_dir.mkdir(parents=True, exist_ok=True)
+        prediction_rank_path = prediction_dir / (
+            f"epoch-{params.cur_epoch:04d}.rank-{params.rank}.jsonl"
+        )
+        prediction_stream = prediction_rank_path.open("w", encoding="utf-8")
+
+    panphon_distance = None
+    panphon_feature_table = None
+    if params.valid_decode:
+        panphon_site = os.environ.get("PANPHON_SITE_PACKAGES", "")
+        if panphon_site and panphon_site not in sys.path:
+            sys.path.append(panphon_site)
+        try:
+            import panphon
+            import panphon.distance
+
+            panphon_distance = panphon.distance.Distance()
+            panphon_feature_table = panphon.FeatureTable()
+        except ImportError as exc:
+            raise RuntimeError(
+                "Validation PFER requires PanPhon. Set PANPHON_SITE_PACKAGES "
+                "to a site-packages directory containing panphon."
+            ) from exc
 
     valid_iter = tqdm(
         valid_dl,
@@ -1337,27 +1670,77 @@ def compute_validation_loss(
         disable=not params.show_progress or params.rank != 0,
     )
     for batch_idx, batch in enumerate(valid_iter):
-        loss, loss_info = compute_loss(
-            params=params,
-            model=model,
-            sp=sp,
-            batch=batch,
-            is_training=False,
-        )
+        with torch.autocast(
+            enabled=params.use_fp16,
+            device_type="cuda",
+            dtype=torch.bfloat16,
+        ):
+            loss, loss_info = compute_loss(
+                params=params,
+                model=model,
+                sp=sp,
+                batch=batch,
+                is_training=False,
+            )
         assert loss.requires_grad is False
         tot_loss = tot_loss + loss_info
         if params.valid_decode:
             raw_model = model.module if isinstance(model, DDP) else model
             feature = batch["inputs"].to(next(raw_model.parameters()).device)
             feature_lens = batch["supervisions"]["num_frames"].to(feature.device)
-            encoder_out, encoder_out_lens = raw_model.forward_encoder(
-                feature, feature_lens
-            )
-            ctc_output = raw_model.ctc_output(encoder_out)
-            hypotheses = ctc_greedy_search(
-                ctc_output, encoder_out_lens, blank_id=params.blank_id
-            )
+            with torch.autocast(
+                enabled=params.use_fp16,
+                device_type="cuda",
+                dtype=torch.bfloat16,
+            ):
+                if probe_enabled:
+                    (
+                        encoder_out,
+                        encoder_out_lens,
+                        intermediate,
+                        intermediate_lens,
+                    ) = raw_model.forward_encoder_with_intermediate(
+                        feature, feature_lens
+                    )
+                    probe_output = raw_model.intermediate_ottc_log_probs(
+                        intermediate
+                    )
+                    probe_hypotheses = ctc_greedy_search(
+                        probe_output,
+                        intermediate_lens,
+                        blank_id=params.blank_id,
+                    )
+                    probe_best_tokens = probe_output.argmax(dim=-1)
+                    for token_row, length in zip(
+                        probe_best_tokens, intermediate_lens
+                    ):
+                        valid_tokens = token_row[: int(length)]
+                        probe_blank_frames += (
+                            valid_tokens == params.blank_id
+                        ).sum().item()
+                        probe_decoded_frames += int(length)
+                else:
+                    encoder_out, encoder_out_lens = raw_model.forward_encoder(
+                        feature, feature_lens
+                    )
+                    probe_hypotheses = [None] * feature.size(0)
+                ctc_output = raw_model.ctc_output(encoder_out)
             best_tokens = ctc_output.argmax(dim=-1)
+            if params.ctc_loss_type == "subphonetic_ottc":
+                decode_fn = (
+                    s3t2_star_star_greedy_complete
+                    if params.subphonetic_decode
+                    == "s3t2_star_star_greedy_complete"
+                    else s3t2_greedy_complete
+                )
+                hypotheses = decode_fn(
+                    best_tokens, encoder_out_lens, num_states=3,
+                    blank_id=params.blank_id
+                )
+            else:
+                hypotheses = ctc_greedy_search(
+                    ctc_output, encoder_out_lens, blank_id=params.blank_id
+                )
             for token_row, length in zip(best_tokens, encoder_out_lens):
                 valid_tokens = token_row[: int(length)]
                 blank_frames += (valid_tokens == params.blank_id).sum().item()
@@ -1365,7 +1748,18 @@ def compute_validation_loss(
             references = sp.encode(
                 batch["supervisions"]["text"], out_type=int
             )
-            for reference, hypothesis in zip(references, hypotheses):
+            cuts = batch["supervisions"].get("cut", [])
+            cut_ids = [
+                getattr(cut, "id", f"batch{batch_idx}-utt{i}")
+                for i, cut in enumerate(cuts)
+            ]
+            if not cut_ids:
+                cut_ids = [
+                    f"batch{batch_idx}-utt{i}" for i in range(len(references))
+                ]
+            for cut_id, reference, hypothesis, probe_hypothesis in zip(
+                cut_ids, references, hypotheses, probe_hypotheses
+            ):
                 counts = _edit_counts(reference, hypothesis)
                 errors = counts["S"] + counts["D"] + counts["I"]
                 token_errors += errors
@@ -1376,6 +1770,65 @@ def compute_validation_loss(
                 insertions += counts["I"]
                 exact_utterances += int(errors == 0)
                 utterances += 1
+                if probe_hypothesis is not None:
+                    probe_counts = _edit_counts(reference, probe_hypothesis)
+                    probe_errors = (
+                        probe_counts["S"]
+                        + probe_counts["D"]
+                        + probe_counts["I"]
+                    )
+                    probe_token_errors += probe_errors
+                    probe_ref_tokens += len(reference)
+                    probe_hyp_tokens += len(probe_hypothesis)
+                    probe_substitutions += probe_counts["S"]
+                    probe_deletions += probe_counts["D"]
+                    probe_insertions += probe_counts["I"]
+                    probe_exact_utterances += int(probe_errors == 0)
+                    probe_utterances += 1
+                try:
+                    ref_ipa = sp.decode(reference)
+                    hyp_ipa = sp.decode(hypothesis)
+                    ref_segments = panphon_feature_table.ipa_segs(ref_ipa)
+                    if ref_segments:
+                        pfer_cost += float(
+                            panphon_distance.feature_edit_distance(
+                                hyp_ipa, ref_ipa
+                            )
+                        )
+                        pfer_ref_segments += len(ref_segments)
+                        pfer_utterances += 1
+                    else:
+                        pfer_skipped += 1
+                except Exception as exc:
+                    pfer_skipped += 1
+                    if pfer_skipped <= 3:
+                        logging.warning(
+                            "Skipping PFER for one validation utterance: %s",
+                            exc,
+                        )
+                if prediction_stream is not None:
+                    row = {
+                        "cut_id": cut_id,
+                        "reference_ids": list(reference),
+                        "reference": sp.decode(reference),
+                        "final_ctc": {
+                            "hypothesis_ids": list(hypothesis),
+                            "hypothesis": sp.decode(hypothesis),
+                            "substitutions": counts["S"],
+                            "deletions": counts["D"],
+                            "insertions": counts["I"],
+                        },
+                    }
+                    if probe_hypothesis is not None:
+                        row["probe_ottc"] = {
+                            "position": params.intermediate_ottc_position,
+                            "hypothesis_ids": list(probe_hypothesis),
+                            "hypothesis": sp.decode(probe_hypothesis),
+                            "substitutions": probe_counts["S"],
+                            "deletions": probe_counts["D"],
+                            "insertions": probe_counts["I"],
+                        }
+                    prediction_stream.write(json.dumps(row) + "\n")
         valid_iter.set_postfix(
             loss=f'{tot_loss["loss"] / max(tot_loss["frames"], 1):.5f}',
             ter=(
@@ -1390,6 +1843,9 @@ def compute_validation_loss(
             ),
         )
 
+    if prediction_stream is not None:
+        prediction_stream.close()
+
     if world_size > 1:
         tot_loss.reduce(loss.device)
         decode_counts = torch.tensor(
@@ -1403,6 +1859,89 @@ def compute_validation_loss(
         (token_errors, ref_tokens, exact_utterances, utterances,
          substitutions, deletions, insertions, hyp_tokens,
          blank_frames, decoded_frames) = decode_counts.tolist()
+        pfer_stats = torch.tensor(
+            [pfer_cost, pfer_ref_segments, pfer_utterances, pfer_skipped],
+            dtype=torch.float64,
+            device=loss.device,
+        )
+        torch.distributed.all_reduce(pfer_stats)
+        (
+            pfer_cost,
+            pfer_ref_segments,
+            pfer_utterances,
+            pfer_skipped,
+        ) = pfer_stats.tolist()
+        probe_counts_tensor = torch.tensor(
+            [
+                probe_token_errors,
+                probe_ref_tokens,
+                probe_exact_utterances,
+                probe_utterances,
+                probe_substitutions,
+                probe_deletions,
+                probe_insertions,
+                probe_hyp_tokens,
+                probe_blank_frames,
+                probe_decoded_frames,
+            ],
+            dtype=torch.long,
+            device=loss.device,
+        )
+        torch.distributed.all_reduce(probe_counts_tensor)
+        (
+            probe_token_errors,
+            probe_ref_tokens,
+            probe_exact_utterances,
+            probe_utterances,
+            probe_substitutions,
+            probe_deletions,
+            probe_insertions,
+            probe_hyp_tokens,
+            probe_blank_frames,
+            probe_decoded_frames,
+        ) = probe_counts_tensor.tolist()
+
+    if params.valid_decode and params.valid_save_predictions:
+        if world_size > 1:
+            torch.distributed.barrier()
+        if params.rank == 0:
+            prediction_dir = Path(params.exp_dir) / "valid_predictions"
+            merged_path = prediction_dir / f"epoch-{params.cur_epoch:04d}.jsonl"
+            tsv_path = prediction_dir / f"epoch-{params.cur_epoch:04d}.tsv"
+            with merged_path.open("w", encoding="utf-8") as merged, tsv_path.open(
+                "w", encoding="utf-8"
+            ) as tsv:
+                tsv.write(
+                    "cut_id\treference\tfinal_ctc_hyp\tprobe_ottc_hyp\n"
+                )
+                for rank_idx in range(world_size):
+                    rank_path = prediction_dir / (
+                        f"epoch-{params.cur_epoch:04d}.rank-{rank_idx}.jsonl"
+                    )
+                    if not rank_path.is_file():
+                        raise FileNotFoundError(rank_path)
+                    with rank_path.open(encoding="utf-8") as rank_stream:
+                        for line in rank_stream:
+                            merged.write(line)
+                            row = json.loads(line)
+                            probe_hyp = row.get("probe_ottc", {}).get(
+                                "hypothesis", ""
+                            )
+                            values = (
+                                str(row["cut_id"]),
+                                str(row["reference"]),
+                                str(row["final_ctc"]["hypothesis"]),
+                                str(probe_hyp),
+                            )
+                            tsv.write(
+                                "\t".join(
+                                    value.replace("\t", " ").replace("\n", " ")
+                                    for value in values
+                                )
+                                + "\n"
+                            )
+        if world_size > 1:
+            torch.distributed.barrier()
 
     loss_value = tot_loss["loss"] / tot_loss["frames"]
     if loss_value < params.best_valid_loss:
@@ -1410,29 +1949,164 @@ def compute_validation_loss(
         params.best_valid_loss = loss_value
 
     decode_metrics = {
+        "phone_error_rate": 100.0 * token_errors / max(ref_tokens, 1),
         "token_error_rate": 100.0 * token_errors / max(ref_tokens, 1),
         "exact_match_rate": 100.0 * exact_utterances / max(utterances, 1),
         "token_errors": token_errors,
         "ref_tokens": ref_tokens,
         "utterances": utterances,
+        "substitutions": substitutions,
+        "deletions": deletions,
+        "insertions": insertions,
+        "hyp_tokens": hyp_tokens,
         "substitution_rate": 100.0 * substitutions / max(ref_tokens, 1),
         "deletion_rate": 100.0 * deletions / max(ref_tokens, 1),
         "insertion_rate": 100.0 * insertions / max(ref_tokens, 1),
         "hyp_ref_length_ratio": hyp_tokens / max(ref_tokens, 1),
         "blank_frame_rate": 100.0 * blank_frames / max(decoded_frames, 1),
+        "phone_correct_rate": 100.0
+        * (ref_tokens - substitutions - deletions)
+        / max(ref_tokens, 1),
+        "phone_accuracy": 100.0
+        * (ref_tokens - substitutions - deletions - insertions)
+        / max(ref_tokens, 1),
+        "pfer": 100.0 * pfer_cost / max(pfer_ref_segments, 1),
+        "pfer_cost": pfer_cost,
+        "pfer_ref_segments": int(pfer_ref_segments),
+        "pfer_utterances": int(pfer_utterances),
+        "pfer_skipped": int(pfer_skipped),
     }
+    if probe_enabled:
+        decode_metrics.update(
+            {
+                "probe_phone_error_rate": 100.0
+                * probe_token_errors
+                / max(probe_ref_tokens, 1),
+                "probe_phone_correct_rate": 100.0
+                * (
+                    probe_ref_tokens
+                    - probe_substitutions
+                    - probe_deletions
+                )
+                / max(probe_ref_tokens, 1),
+                "probe_phone_accuracy": 100.0
+                * (
+                    probe_ref_tokens
+                    - probe_substitutions
+                    - probe_deletions
+                    - probe_insertions
+                )
+                / max(probe_ref_tokens, 1),
+                "probe_exact_match_rate": 100.0
+                * probe_exact_utterances
+                / max(probe_utterances, 1),
+                "probe_token_errors": probe_token_errors,
+                "probe_ref_tokens": probe_ref_tokens,
+                "probe_utterances": probe_utterances,
+                "probe_substitutions": probe_substitutions,
+                "probe_deletions": probe_deletions,
+                "probe_insertions": probe_insertions,
+                "probe_hyp_tokens": probe_hyp_tokens,
+                "probe_substitution_rate": 100.0
+                * probe_substitutions
+                / max(probe_ref_tokens, 1),
+                "probe_deletion_rate": 100.0
+                * probe_deletions
+                / max(probe_ref_tokens, 1),
+                "probe_insertion_rate": 100.0
+                * probe_insertions
+                / max(probe_ref_tokens, 1),
+                "probe_hyp_ref_length_ratio": probe_hyp_tokens
+                / max(probe_ref_tokens, 1),
+                "probe_blank_frame_rate": 100.0
+                * probe_blank_frames
+                / max(probe_decoded_frames, 1),
+            }
+        )
     if params.valid_decode and decode_metrics["token_error_rate"] < params.best_valid_ter:
         params.best_valid_ter = decode_metrics["token_error_rate"]
         params.best_valid_ter_epoch = params.cur_epoch
+    if (
+        params.valid_decode
+        and probe_enabled
+        and decode_metrics["probe_phone_error_rate"]
+        < params.best_valid_probe_per
+    ):
+        params.best_valid_probe_per = decode_metrics["probe_phone_error_rate"]
+        params.best_valid_probe_per_epoch = params.cur_epoch
     if params.rank == 0:
         history_metrics = decode_metrics if params.valid_decode else {}
+        history_row = {
+            "epoch": params.cur_epoch,
+            "global_batch": params.batch_idx_train,
+            "target_mode": params.target_mode,
+            "target_vocab_size": params.vocab_size,
+            "valid_loss": loss_value,
+            "valid_ctc_loss_per_utterance": (
+                tot_loss["ctc_loss"] / max(tot_loss["utterances"], 1)
+            ),
+            "valid_ctc_objective": (
+                tot_loss["ctc_objective"] / max(tot_loss["frames"], 1)
+            ),
+            "valid_probe_ottc_loss_per_utterance": (
+                tot_loss["probe_ottc_loss"]
+                / max(tot_loss["utterances"], 1)
+                if probe_enabled
+                else None
+            ),
+            "valid_probe_ottc_objective": (
+                tot_loss["probe_ottc_objective"]
+                / max(tot_loss["frames"], 1)
+                if probe_enabled
+                else None
+            ),
+            "valid_diacritic_loss_per_utterance": (
+                tot_loss["diacritic_loss"]
+                / max(tot_loss["utterances"], 1)
+                if params.diacritic_head_num_labels > 0
+                else None
+            ),
+            "valid_diacritic_objective": (
+                tot_loss["diacritic_objective"]
+                / max(tot_loss["frames"], 1)
+                if params.diacritic_head_num_labels > 0
+                else None
+            ),
+            **history_metrics,
+        }
         with (Path(params.exp_dir) / "valid_metrics.jsonl").open("a") as stream:
-            stream.write(json.dumps({
-                "epoch": params.cur_epoch,
-                "global_batch": params.batch_idx_train,
-                "valid_loss": loss_value,
-                **history_metrics,
-            }) + "\n")
+            stream.write(json.dumps(history_row) + "\n")
+        if params.valid_decode:
+            with (Path(params.exp_dir) / "per.txt").open("a") as stream:
+                stream.write(
+                    f"epoch {params.cur_epoch:04d} "
+                    f"%PER {decode_metrics['phone_error_rate']:.2f} "
+                    f"[ {decode_metrics['token_errors']} / "
+                    f"{decode_metrics['ref_tokens']}, "
+                    f"{decode_metrics['insertions']} ins, "
+                    f"{decode_metrics['deletions']} del, "
+                    f"{decode_metrics['substitutions']} sub ] "
+                    f"%PFER {decode_metrics['pfer']:.2f} "
+                    f"[ {decode_metrics['pfer_cost']:.2f} / "
+                    f"{decode_metrics['pfer_ref_segments']} segments ] "
+                    f"loss {loss_value:.6f} "
+                    f"exact {decode_metrics['exact_match_rate']:.2f}%\n"
+                )
+                if probe_enabled:
+                    stream.write(
+                        f"epoch {params.cur_epoch:04d} PROBE "
+                        f"position={params.intermediate_ottc_position} "
+                        f"%PER {decode_metrics['probe_phone_error_rate']:.2f} "
+                        f"%Corr {decode_metrics['probe_phone_correct_rate']:.2f} "
+                        f"%Acc {decode_metrics['probe_phone_accuracy']:.2f} "
+                        f"[ {decode_metrics['probe_token_errors']} / "
+                        f"{decode_metrics['probe_ref_tokens']}, "
+                        f"{decode_metrics['probe_insertions']} ins, "
+                        f"{decode_metrics['probe_deletions']} del, "
+                        f"{decode_metrics['probe_substitutions']} sub ] "
+                        f"len_ratio "
+                        f"{decode_metrics['probe_hyp_ref_length_ratio']:.3f}\n"
+                    )
     return tot_loss, decode_metrics
 
 
@@ -1498,15 +2172,51 @@ def train_one_epoch(
             rank=0,
         )
 
+    def synchronized_train_batches():
+        """Stop every DDP rank when the first rank exhausts its SHAR stream."""
+        iterator = iter(train_dl)
+        while True:
+            try:
+                batch = next(iterator)
+                has_batch = 1
+            except StopIteration:
+                batch = None
+                has_batch = 0
+
+            if world_size > 1:
+                availability = torch.tensor(
+                    has_batch,
+                    dtype=torch.int32,
+                    device=next(model.parameters()).device,
+                )
+                torch.distributed.all_reduce(
+                    availability, op=torch.distributed.ReduceOp.MIN
+                )
+                if availability.item() == 0:
+                    if has_batch:
+                        logging.info(
+                            "Dropping the local tail batch so all DDP ranks end "
+                            "epoch %s together.",
+                            params.cur_epoch,
+                        )
+                    break
+            elif not has_batch:
+                break
+
+            yield batch
+
     train_iter = tqdm(
-        train_dl,
+        synchronized_train_batches(),
         total=params.epoch_batches_hint or None,
         desc=f"Epoch {params.cur_epoch}/{params.num_epochs} train",
         unit="batch",
         dynamic_ncols=True,
         disable=not params.show_progress or rank != 0,
     )
+    previous_step_end = time.perf_counter()
     for batch_idx, batch in enumerate(train_iter):
+        step_start = time.perf_counter()
+        data_wait_s = step_start - previous_step_end
         if params.max_train_batches > 0 and batch_idx >= params.max_train_batches:
             break
         if batch_idx % 10 == 0:
@@ -1526,6 +2236,33 @@ def train_one_epoch(
                     is_training=True,
                     spec_augment=spec_augment,
                 )
+            local_loss_finite = torch.isfinite(loss)
+            global_loss_finite = local_loss_finite.to(dtype=torch.int32)
+            if world_size > 1:
+                # Every rank must make the same control-flow decision before
+                # backward. Otherwise ranks with a finite local loss enter the
+                # DDP gradient all-reduce while a rank with an infinite loss
+                # skips it, and the whole job deadlocks.
+                torch.distributed.all_reduce(
+                    global_loss_finite, op=torch.distributed.ReduceOp.MIN
+                )
+            if global_loss_finite.item() == 0:
+                if local_loss_finite.item():
+                    logging.warning(
+                        "Skipping training step at epoch=%s batch=%s because "
+                        "another DDP rank reported a non-finite loss.",
+                        params.cur_epoch,
+                        batch_idx,
+                    )
+                else:
+                    logging.warning(
+                        "Skipping non-finite training loss at epoch=%s batch=%s: %s",
+                        params.cur_epoch,
+                        batch_idx,
+                        loss_info,
+                    )
+                optimizer.zero_grad()
+                continue
             # summary stats
             tot_loss = (tot_loss * (1 - 1 / params.reset_interval)) + loss_info
             memory_gb = (
@@ -1545,6 +2282,43 @@ def train_one_epoch(
             # in the batch and there is no normalization to it so far.
             loss = loss / params.grad_accumulation
             loss.backward()
+            grad_finite_flags = [
+                (name, torch.isfinite(parameter.grad).all())
+                for name, parameter in model.named_parameters()
+                if parameter.grad is not None
+            ]
+            all_grads_finite = torch.stack(
+                [flag for _, flag in grad_finite_flags]
+            ).all()
+            global_grads_finite = all_grads_finite.to(dtype=torch.int32)
+            if world_size > 1:
+                # Keep optimizer/scheduler state identical on every rank even
+                # if a non-finite gradient is observed only locally.
+                torch.distributed.all_reduce(
+                    global_grads_finite, op=torch.distributed.ReduceOp.MIN
+                )
+            if global_grads_finite.item() == 0:
+                nonfinite_grads = [
+                    name for name, flag in grad_finite_flags if not flag
+                ]
+                if nonfinite_grads:
+                    logging.warning(
+                        "Skipping optimizer step with non-finite gradients at "
+                        "epoch=%s batch=%s; affected=%d first=%s",
+                        params.cur_epoch,
+                        batch_idx,
+                        len(nonfinite_grads),
+                        nonfinite_grads[:8],
+                    )
+                else:
+                    logging.warning(
+                        "Skipping optimizer step at epoch=%s batch=%s because "
+                        "another DDP rank reported non-finite gradients.",
+                        params.cur_epoch,
+                        batch_idx,
+                    )
+                optimizer.zero_grad()
+                continue
             scheduler.step_batch(params.batch_idx_train)
 
             #scaler.step(optimizer)
@@ -1553,12 +2327,16 @@ def train_one_epoch(
                 optimizer.step()
                 optimizer.zero_grad()
             
-        except Exception as e:
-            logging.info(
-                f"Caught exception: {e}."
-            )
-            save_bad_model()
+        except Exception:
+            logging.exception("Caught exception while training a batch")
             display_and_save_batch(batch, params=params, sp=sp)
+            try:
+                save_bad_model()
+            except Exception as checkpoint_error:
+                logging.error(
+                    "Could not save bad-model checkpoint after training failure: %s",
+                    checkpoint_error,
+                )
             raise
 
         if params.print_diagnostics and batch_idx == 5:
@@ -1617,33 +2395,81 @@ def train_one_epoch(
                 raise_grad_scale_is_too_small_error(cur_grad_scale)
 
         if batch_idx % params.log_interval == 0:
+            step_s = time.perf_counter() - step_start
             cur_lr = max(scheduler.get_last_lr())
             cur_grad_scale = 40 #scaler._scale.item() if params.use_fp16 else 1.0
+            objective_summary = ""
+            if params.use_ctc:
+                num_frames = max(loss_info["frames"], 1)
+                objective_summary = (
+                    f"ctc_objective="
+                    f"{loss_info['ctc_objective'] / num_frames:.6f}, "
+                )
+            if params.intermediate_ottc_position != "none":
+                num_utts = max(loss_info["utterances"], 1)
+                objective_summary += (
+                    f"ctc_raw_per_utt="
+                    f"{loss_info['ctc_loss'] / num_utts:.6f}, "
+                    f"probe_ottc_loss_per_utt="
+                    f"{loss_info['probe_ottc_loss'] / num_utts:.6f}, "
+                    f"probe_ottc_objective="
+                    f"{loss_info['probe_ottc_objective'] / num_frames:.6f}, "
+                )
 
             logging.info(
                 f"Epoch {params.cur_epoch}, "
                 f"batch {batch_idx}, loss[{loss_info}], "
                 f"tot_loss[{tot_loss}], batch size: {batch_size}, "
+                f"{objective_summary}"
                 f"lr: {cur_lr:.2e}, "
-                 ""
+                f"data_wait_s: {data_wait_s:.3f}, "
+                f"step_s: {step_s:.3f}, "
             )
 
-            if params.wandb and rank==0:
-                wandb.log(
-                    {"train/learning_rate":cur_lr}, params.batch_idx_train
+            if params.wandb and rank == 0:
+                wandb_metrics = {
+                    "train/learning_rate": cur_lr,
+                    "train/batch_size": batch_size,
+                    "train/data_wait_s": data_wait_s,
+                    "train/step_s": step_s,
+                    "train/peak_gpu_memory_gb": memory_gb,
+                    "train/epoch": params.cur_epoch,
+                }
+                wandb_metrics.update(
+                    {
+                        f"train/current_{k}": v
+                        for k, v in loss_info.norm_items()
+                    }
                 )
-                
-                for k,v in loss_info.norm_items():
-                    wandb.log({f"train/current_{k}":v}, params.batch_idx_train)
-                
-                for k,v in tot_loss.norm_items():
-                    wandb.log({f"train_tot/{k}":v}, params.batch_idx_train)
-                    
-                
+                wandb_metrics.update(
+                    {
+                        f"train_tot/{k}": v
+                        for k, v in tot_loss.norm_items()
+                    }
+                )
+                current_metrics = dict(loss_info.norm_items())
+                smoothed_metrics = dict(tot_loss.norm_items())
+                for source_name, dashboard_name in (
+                    ("loss", "total_objective"),
+                    ("ctc_objective", "ctc_objective"),
+                    ("probe_ottc_objective", "ottc_objective"),
+                    ("cr_objective", "cr_objective"),
+                    ("weighted_ctc_loss", "weighted_ctc_objective"),
+                    ("weighted_probe_ottc_loss", "weighted_ottc_objective"),
+                    ("weighted_cr_loss", "weighted_cr_objective"),
+                ):
+                    if source_name in current_metrics:
+                        wandb_metrics[
+                            f"loss/current_{dashboard_name}"
+                        ] = current_metrics[source_name]
+                    if source_name in smoothed_metrics:
+                        wandb_metrics[
+                            f"loss/smoothed_{dashboard_name}"
+                        ] = smoothed_metrics[source_name]
                 if params.use_fp16:
-                    wandb.log(
-                        {"train/grad_scale":cur_grad_scale}, params.batch_idx_train
-                    )
+                    wandb_metrics["train/grad_scale"] = cur_grad_scale
+                wandb.log(wandb_metrics, step=params.batch_idx_train)
+        previous_step_end = time.perf_counter()
 
         if (
             params.valid_every_epochs == 0
@@ -1653,7 +2479,7 @@ def train_one_epoch(
             logging.info("Computing validation loss")
             valid_info, valid_decode = compute_validation_loss(
                 params=params,
-                model=model,
+                model=model.module if isinstance(model, DDP) else model,
                 sp=sp,
                 valid_dl=valid_dl,
                 world_size=world_size,
@@ -1662,11 +2488,12 @@ def train_one_epoch(
             logging.info(f"Epoch {params.cur_epoch}, validation: {valid_info}")
             if params.valid_decode:
                 logging.info(
-                    "EPOCH_SUMMARY epoch=%s dev_TER=%.2f%% S=%.2f%% D=%.2f%% "
+                    "EPOCH_SUMMARY epoch=%s dev_PER=%.2f%% PFER=%.2f%% S=%.2f%% D=%.2f%% "
                     "I=%.2f%% blank=%.2f%% len_ratio=%.3f exact=%.2f%% "
-                    "best_TER=%.2f%%@epoch%s edits=%s ref_tokens=%s utts=%s",
+                    "best_PER=%.2f%%@epoch%s edits=%s ref_tokens=%s utts=%s",
                     params.cur_epoch,
                     valid_decode["token_error_rate"],
+                    valid_decode["pfer"],
                     valid_decode["substitution_rate"],
                     valid_decode["deletion_rate"],
                     valid_decode["insertion_rate"],
@@ -1679,6 +2506,26 @@ def train_one_epoch(
                     valid_decode["ref_tokens"],
                     valid_decode["utterances"],
                 )
+                if params.intermediate_ottc_position != "none":
+                    logging.info(
+                        "PROBE_SUMMARY epoch=%s position=%s probe_loss_per_utt=%.6f "
+                        "PER=%.2f%% Corr=%.2f%% Acc=%.2f%% S=%.2f%% D=%.2f%% "
+                        "I=%.2f%% blank=%.2f%% len_ratio=%.3f best_PER=%.2f%%@epoch%s",
+                        params.cur_epoch,
+                        params.intermediate_ottc_position,
+                        valid_info["probe_ottc_loss"]
+                        / max(valid_info["utterances"], 1),
+                        valid_decode["probe_phone_error_rate"],
+                        valid_decode["probe_phone_correct_rate"],
+                        valid_decode["probe_phone_accuracy"],
+                        valid_decode["probe_substitution_rate"],
+                        valid_decode["probe_deletion_rate"],
+                        valid_decode["probe_insertion_rate"],
+                        valid_decode["probe_blank_frame_rate"],
+                        valid_decode["probe_hyp_ref_length_ratio"],
+                        params.best_valid_probe_per,
+                        params.best_valid_probe_per_epoch,
+                    )
             logging.info(
                 f"Maximum memory allocated so far is {torch.cuda.max_memory_allocated()//1000000}MB"
             )
@@ -1689,6 +2536,7 @@ def train_one_epoch(
                 if params.valid_decode:
                     wandb.log(
                         {
+                            "valid/phone_error_rate": valid_decode["phone_error_rate"],
                             "valid/token_error_rate": valid_decode["token_error_rate"],
                             "valid/exact_match_rate": valid_decode["exact_match_rate"],
                             "valid/substitution_rate": valid_decode["substitution_rate"],
@@ -1921,7 +2769,7 @@ def train_one_epoch_mixed(
             logging.info("Computing validation loss")
             valid_info, valid_decode = compute_validation_loss(
                 params=params,
-                model=model,
+                model=model.module if isinstance(model, DDP) else model,
                 sp=sp,
                 valid_dl=valid_dl,
                 world_size=world_size,
@@ -1930,7 +2778,7 @@ def train_one_epoch_mixed(
             logging.info(f"Epoch {params.cur_epoch}, validation: {valid_info}")
             if params.valid_decode:
                 logging.info(
-                    "Epoch %s, dev_TER=%.2f%%, dev_exact=%.2f%%",
+                    "Epoch %s, dev_PER=%.2f%%, dev_exact=%.2f%%",
                     params.cur_epoch,
                     valid_decode["token_error_rate"],
                     valid_decode["exact_match_rate"],
@@ -1972,6 +2820,15 @@ def run(rank, world_size, args):
         params.ctc_loss_type = "crctc" if params.use_cr_ctc else "ctc"
     else:
         params.use_cr_ctc = params.ctc_loss_type in ("crctc", "crottc")
+    if params.ctc_loss_type == "subphonetic_ottc":
+        expected_decode = {
+            "s3_t2": "s3t2_greedy_complete",
+            "s3_t2_star_star": "s3t2_star_star_greedy_complete",
+        }[params.subphonetic_topology]
+        if params.subphonetic_decode != expected_decode:
+            raise ValueError(
+                f"{params.subphonetic_topology} requires {expected_decode}"
+            )
     if params.ctc_loss_type != "ctc" and (
         not params.use_ctc or params.use_transducer
     ):
@@ -1979,6 +2836,39 @@ def run(rank, world_size, args):
             f"{params.ctc_loss_type} requires --use-ctc true and "
             "--use-transducer false"
         )
+    if params.intermediate_ottc_position != "none":
+        if (
+            params.ctc_loss_type not in ("ctc", "crctc")
+            or not params.use_ctc
+            or params.use_transducer
+            or (
+                params.ctc_loss_type == "ctc"
+                and params.use_cr_ctc
+            )
+            or (
+                params.ctc_loss_type == "crctc"
+                and not params.use_cr_ctc
+            )
+        ):
+            raise ValueError(
+                "Intermediate OTTC requires a final CTC or CR-CTC objective: "
+                "--ctc-loss-type {ctc,crctc} --use-ctc true "
+                "--use-transducer false, with --use-cr-ctc matching "
+                "--ctc-loss-type"
+            )
+        if params.use_attention_decoder:
+            raise ValueError(
+                "Intermediate OTTC probing does not support the attention decoder"
+            )
+        if abs(
+            params.ctc_loss_scale
+            + params.intermediate_ottc_loss_scale
+            - 1.0
+        ) > 1e-6:
+            raise ValueError(
+                "--ctc-loss-scale and --intermediate-ottc-loss-scale "
+                "must sum to 1"
+            )
     params.print_diagnostics = False
     params.total_flops = 0.0
 
@@ -2002,24 +2892,70 @@ def run(rank, world_size, args):
     logging.info("Training started")
     
     if params.wandb and rank == 0:
-        wandb.init(project=params.wandb_project,name=params.wandb_run,entity='lingjzhu')
+        wandb_run_id = os.environ.get("WANDB_RUN_ID")
+        try:
+            wandb_dir = os.environ.get("WANDB_DIR")
+            if wandb_dir:
+                Path(wandb_dir).mkdir(parents=True, exist_ok=True)
+            wandb.init(
+                project=params.wandb_project,
+                name=params.wandb_run,
+                id=wandb_run_id,
+                resume="allow" if wandb_run_id else None,
+                config=dict(vars(args)),
+            )
+        except Exception:
+            logging.exception(
+                "W&B initialization failed; continuing training without W&B"
+            )
+            params.wandb = False
 
     device = torch.device("cpu")
     if torch.cuda.is_available():
         device = torch.device("cuda", local_rank)
     logging.info(f"Device: {device}")
 
-    sp = spm.SentencePieceProcessor()
-    sp.load(params.bpe_model)
+    sentencepiece = spm.SentencePieceProcessor()
+    sentencepiece.load(params.bpe_model)
+    sp = IpaTargetTokenizer(
+        mode=params.target_mode,
+        sentencepiece=sentencepiece,
+        vocab_path=params.target_vocab or None,
+    )
 
     # <blk> is defined in local/train_bpe_model.py
     params.blank_id = sp.piece_to_id("<blk>")
     params.sos_id = params.eos_id = sp.piece_to_id("<sos/eos>")
     params.vocab_size = sp.get_piece_size()
+    params.diacritic_head_num_labels = len(sp.diacritic_labels)
+    if params.target_mode == "panphon_base_diacritic_multilabel":
+        if params.ctc_loss_type != "ottc":
+            raise ValueError(
+                "panphon_base_diacritic_multilabel requires --ctc-loss-type ottc"
+            )
+        if params.remove_diacritics:
+            raise ValueError(
+                "--remove-diacritics conflicts with the diacritic multilabel head"
+            )
+    logging.info(
+        "Target tokenizer mode=%s vocab_size=%s diacritic_labels=%s",
+        params.target_mode,
+        params.vocab_size,
+        list(sp.diacritic_labels),
+    )
 
     if not params.use_transducer:
-        if not params.use_attention_decoder:
+        if (
+            not params.use_attention_decoder
+            and params.intermediate_ottc_position == "none"
+        ):
             params.ctc_loss_scale = 1.0
+        elif params.intermediate_ottc_position != "none":
+            assert abs(
+                params.ctc_loss_scale
+                + params.intermediate_ottc_loss_scale
+                - 1.0
+            ) < 1e-6
         else:
             assert params.ctc_loss_scale + params.attention_decoder_loss_scale == 1.0, (
                 params.ctc_loss_scale, params.attention_decoder_loss_scale
@@ -2106,6 +3042,56 @@ def run(rank, world_size, args):
 
     librispeech = MultilingualAsrDataModule(args)
 
+    if params.valid_only:
+        # The normal training loop sets this at the beginning of each epoch.
+        # A validation-only run returns before entering that loop, so derive it
+        # from the checkpoint-adjusted start_epoch instead.
+        params.cur_epoch = params.start_epoch
+        if params.valid_shar_dir:
+            valid_cuts = librispeech.cuts_from_shar_dirs(
+                params.valid_shar_dir,
+                shuffle=False,
+                split_for_dataloading=False,
+            )
+        else:
+            valid_cuts = librispeech.dev_clean_cuts()
+            valid_cuts += librispeech.dev_other_cuts()
+        valid_dl = librispeech.valid_dataloaders(valid_cuts)
+        logging.info(
+            "Running validation-only evaluation for global_batch=%s",
+            params.batch_idx_train,
+        )
+        valid_info, valid_decode = compute_validation_loss(
+            params=params,
+            model=model.module if isinstance(model, DDP) else model,
+            sp=sp,
+            valid_dl=valid_dl,
+            world_size=world_size,
+        )
+        if rank == 0:
+            logging.info("Validation-only loss: %s", valid_info)
+            if params.valid_decode:
+                logging.info(
+                    "VALIDATION_ONLY_SUMMARY checkpoint=%s epoch=%s "
+                    "dev_PER=%.2f%% PFER=%.2f%% S=%.2f%% D=%.2f%% "
+                    "I=%.2f%% exact=%.2f%% edits=%s ref_tokens=%s utts=%s",
+                    params.start_batch,
+                    params.cur_epoch,
+                    valid_decode["token_error_rate"],
+                    valid_decode["pfer"],
+                    valid_decode["substitution_rate"],
+                    valid_decode["deletion_rate"],
+                    valid_decode["insertion_rate"],
+                    valid_decode["exact_match_rate"],
+                    valid_decode["token_errors"],
+                    valid_decode["ref_tokens"],
+                    valid_decode["utterances"],
+                )
+        if world_size > 1:
+            torch.distributed.barrier()
+            cleanup_dist()
+        return
+
     if params.train_shar_dir:
         train_cuts = librispeech.cuts_from_shar_dirs(
             params.train_shar_dir, shuffle=True
@@ -2130,11 +3116,21 @@ def run(rank, world_size, args):
     else:
         train_cuts = librispeech.train_clean_100_cuts()
 
-    if params.start_batch > 0 and checkpoints and "sampler" in checkpoints:
+    if (
+        params.start_batch > 0
+        and params.resume_sampler
+        and checkpoints
+        and "sampler" in checkpoints
+    ):
         # We only load the sampler's state dict when it loads a checkpoint
         # saved in the middle of an epoch
         sampler_state_dict = checkpoints["sampler"]
     else:
+        if params.start_batch > 0 and not params.resume_sampler:
+            logging.info(
+                "Not restoring sampler state because --resume-sampler=false; "
+                "the configured dynamic-batching parameters will take effect."
+            )
         sampler_state_dict = None
 
     train_dl = librispeech.train_dataloaders(
@@ -2153,7 +3149,9 @@ def run(rank, world_size, args):
 
     if params.valid_shar_dir:
         valid_cuts = librispeech.cuts_from_shar_dirs(
-            params.valid_shar_dir, shuffle=False
+            params.valid_shar_dir,
+            shuffle=False,
+            split_for_dataloading=False,
         )
     else:
         valid_cuts = librispeech.dev_clean_cuts()
@@ -2179,7 +3177,8 @@ def run(rank, world_size, args):
     for epoch in range(params.start_epoch, params.num_epochs + 1):
         scheduler.step_epoch(epoch - 1)
         fix_random_seed(params.seed + epoch - 1)
-        #train_dl.sampler.set_epoch(epoch - 1)
+        if hasattr(train_dl.dataset, "set_epoch"):
+            train_dl.dataset.set_epoch(epoch - 1)
 
         if params.wandb and rank==0:
             wandb.log({"train/epoch":epoch}, params.batch_idx_train)
@@ -2231,7 +3230,7 @@ def run(rank, world_size, args):
             logging.info("Computing end-of-epoch validation")
             valid_info, valid_decode = compute_validation_loss(
                 params=params,
-                model=model,
+                model=model.module if isinstance(model, DDP) else model,
                 sp=sp,
                 valid_dl=valid_dl,
                 world_size=world_size,
@@ -2240,11 +3239,12 @@ def run(rank, world_size, args):
             logging.info("Epoch %s, validation: %s", epoch, valid_info)
             if params.valid_decode:
                 logging.info(
-                    "EPOCH_SUMMARY epoch=%s dev_TER=%.2f%% S=%.2f%% D=%.2f%% "
+                    "EPOCH_SUMMARY epoch=%s dev_PER=%.2f%% PFER=%.2f%% S=%.2f%% D=%.2f%% "
                     "I=%.2f%% blank=%.2f%% len_ratio=%.3f exact=%.2f%% "
-                    "best_TER=%.2f%%@epoch%s edits=%s ref_tokens=%s utts=%s",
+                    "best_PER=%.2f%%@epoch%s edits=%s ref_tokens=%s utts=%s",
                     epoch,
                     valid_decode["token_error_rate"],
+                    valid_decode["pfer"],
                     valid_decode["substitution_rate"],
                     valid_decode["deletion_rate"],
                     valid_decode["insertion_rate"],
@@ -2257,6 +3257,26 @@ def run(rank, world_size, args):
                     valid_decode["ref_tokens"],
                     valid_decode["utterances"],
                 )
+                if params.intermediate_ottc_position != "none":
+                    logging.info(
+                        "PROBE_SUMMARY epoch=%s position=%s probe_loss_per_utt=%.6f "
+                        "PER=%.2f%% Corr=%.2f%% Acc=%.2f%% S=%.2f%% D=%.2f%% "
+                        "I=%.2f%% blank=%.2f%% len_ratio=%.3f best_PER=%.2f%%@epoch%s",
+                        epoch,
+                        params.intermediate_ottc_position,
+                        valid_info["probe_ottc_loss"]
+                        / max(valid_info["utterances"], 1),
+                        valid_decode["probe_phone_error_rate"],
+                        valid_decode["probe_phone_correct_rate"],
+                        valid_decode["probe_phone_accuracy"],
+                        valid_decode["probe_substitution_rate"],
+                        valid_decode["probe_deletion_rate"],
+                        valid_decode["probe_insertion_rate"],
+                        valid_decode["probe_blank_frame_rate"],
+                        valid_decode["probe_hyp_ref_length_ratio"],
+                        params.best_valid_probe_per,
+                        params.best_valid_probe_per_epoch,
+                    )
             logging.info(
                 "Maximum memory allocated so far is %sMB",
                 torch.cuda.max_memory_allocated() // 1000000,
@@ -2278,6 +3298,9 @@ def run(rank, world_size, args):
         )
 
     logging.info("Done!")
+
+    if params.wandb and rank == 0:
+        wandb.finish()
 
     if world_size > 1:
         torch.distributed.barrier()

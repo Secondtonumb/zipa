@@ -391,6 +391,104 @@ class Zipformer2(EncoderInterface):
 
         return x, lengths
 
+    def forward_with_intermediate(
+        self,
+        x: Tensor,
+        x_lens: Tensor,
+        stack_idx: int,
+        layer_idx: int,
+        src_key_padding_mask: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Run the encoder and expose one internal pre-upsampling layer output.
+
+        This is an opt-in training/probing path.  The regular ``forward`` API is
+        intentionally unchanged for decoding, export, and existing checkpoints.
+
+        Args:
+          x:
+            Input embeddings with shape ``(T, N, C)``.
+          x_lens:
+            Valid lengths before the per-stack downsampling.
+          stack_idx:
+            Zero-based encoder-stack index.
+          layer_idx:
+            Zero-based layer index inside ``stack_idx``.
+          src_key_padding_mask:
+            Padding mask on the input embedding time axis.
+
+        Returns:
+          ``(final_output, final_lengths, intermediate, intermediate_lengths)``.
+          ``intermediate`` is captured after the selected encoder layer and its
+          feature mask, but before the enclosing stack upsamples and combines it
+          with the stack input.
+        """
+        if not 0 <= stack_idx < len(self.encoders):
+            raise ValueError(
+                f"stack_idx={stack_idx} is outside [0, {len(self.encoders)})"
+            )
+        if not 0 <= layer_idx < self.num_encoder_layers[stack_idx]:
+            raise ValueError(
+                f"layer_idx={layer_idx} is outside stack {stack_idx} with "
+                f"{self.num_encoder_layers[stack_idx]} layers"
+            )
+
+        outputs = []
+        intermediate = None
+        feature_masks = self.get_feature_masks(x)
+        chunk_size, left_context_chunks = self.get_chunk_info()
+        attn_mask = self._get_attn_mask(x, chunk_size, left_context_chunks)
+
+        for i, module in enumerate(self.encoders):
+            ds = self.downsampling_factor[i]
+            x = convert_num_channels(x, self.encoder_dim[i])
+            padding_mask = (
+                None
+                if src_key_padding_mask is None
+                else src_key_padding_mask[..., ::ds]
+            )
+            if i == stack_idx:
+                if isinstance(module, DownsampledZipformer2Encoder):
+                    x, intermediate = module.forward_with_intermediate(
+                        x,
+                        layer_idx=layer_idx,
+                        chunk_size=chunk_size,
+                        feature_mask=feature_masks[i],
+                        src_key_padding_mask=padding_mask,
+                        attn_mask=attn_mask,
+                    )
+                else:
+                    x, intermediate = module.forward_with_intermediate(
+                        x,
+                        layer_idx=layer_idx,
+                        chunk_size=chunk_size,
+                        feature_mask=feature_masks[i],
+                        src_key_padding_mask=padding_mask,
+                        attn_mask=attn_mask,
+                    )
+            else:
+                x = module(
+                    x,
+                    chunk_size=chunk_size,
+                    feature_mask=feature_masks[i],
+                    src_key_padding_mask=padding_mask,
+                    attn_mask=attn_mask,
+                )
+            outputs.append(x)
+
+        if intermediate is None:
+            raise RuntimeError(
+                f"Failed to capture stack={stack_idx}, layer={layer_idx}"
+            )
+
+        x = self._get_full_dim_output(outputs)
+        x = self.downsample_output(x)
+        lengths = (
+            x_lens + self.output_downsampling_factor - 1
+        ) // self.output_downsampling_factor
+        ds = self.downsampling_factor[stack_idx]
+        intermediate_lens = (x_lens + ds - 1) // ds
+        return x, lengths, intermediate, intermediate_lens
+
     def _get_attn_mask(
         self, x: Tensor, chunk_size: int, left_context_chunks: int
     ) -> Optional[Tensor]:
@@ -1114,6 +1212,42 @@ class Zipformer2Encoder(nn.Module):
 
         return output
 
+    def forward_with_intermediate(
+        self,
+        src: Tensor,
+        layer_idx: int,
+        chunk_size: int = -1,
+        feature_mask: Union[Tensor, float] = 1.0,
+        attn_mask: Optional[Tensor] = None,
+        src_key_padding_mask: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, Tensor]:
+        """Run all layers and return one post-layer hidden representation."""
+        if not 0 <= layer_idx < self.num_layers:
+            raise ValueError(
+                f"layer_idx={layer_idx} is outside [0, {self.num_layers})"
+            )
+
+        pos_emb = self.encoder_pos(src)
+        output = src
+        output = output * feature_mask
+        intermediate = None
+
+        for i, mod in enumerate(self.layers):
+            output = mod(
+                output,
+                pos_emb,
+                chunk_size=chunk_size,
+                attn_mask=attn_mask,
+                src_key_padding_mask=src_key_padding_mask,
+            )
+            output = output * feature_mask
+            if i == layer_idx:
+                intermediate = output
+
+        if intermediate is None:
+            raise RuntimeError(f"Failed to capture encoder layer {layer_idx}")
+        return output, intermediate
+
     def streaming_forward(
         self,
         src: Tensor,
@@ -1297,6 +1431,34 @@ class DownsampledZipformer2Encoder(nn.Module):
         src = src[: src_orig.shape[0]]
 
         return self.out_combiner(src_orig, src)
+
+    def forward_with_intermediate(
+        self,
+        src: Tensor,
+        layer_idx: int,
+        chunk_size: int = -1,
+        feature_mask: Union[Tensor, float] = 1.0,
+        attn_mask: Optional[Tensor] = None,
+        src_key_padding_mask: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, Tensor]:
+        """Return the stack output and a pre-upsampling internal layer output."""
+        src_orig = src
+        src = self.downsample(src)
+        ds = self.downsample_factor
+        if attn_mask is not None:
+            attn_mask = attn_mask[::ds, ::ds]
+
+        src, intermediate = self.encoder.forward_with_intermediate(
+            src,
+            layer_idx=layer_idx,
+            chunk_size=chunk_size // ds,
+            feature_mask=feature_mask,
+            attn_mask=attn_mask,
+            src_key_padding_mask=src_key_padding_mask,
+        )
+        src = self.upsample(src)
+        src = src[: src_orig.shape[0]]
+        return self.out_combiner(src_orig, src), intermediate
 
     def streaming_forward(
         self,
